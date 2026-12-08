@@ -140,7 +140,7 @@ class WhatIfDialog(QDialog):
         self._edits: dict[str, object] = {}
         ov = scenario.settings_overrides
         for key, label, unit, kind in W.TUNABLE_FIELDS:
-            base_val = getattr(base_settings, key, None)
+            base_val = W.base_value(base_settings, key)
             if kind == "float":
                 w = QLineEdit(
                     "" if key not in ov else f"{float(ov[key]):.6g}")
@@ -157,12 +157,14 @@ class WhatIfDialog(QDialog):
                 phys.addRow(label, holder)
             else:
                 w = QComboBox()
-                base_txt = (W.FILL_MODE_LABELS.get(str(base_val), str(base_val))
-                            if kind == "fill_mode"
+                labels = {"fill_mode": W.FILL_MODE_LABELS,
+                          "fill_override": W.FILL_OVERRIDE_LABELS}.get(kind)
+                base_txt = (labels.get(str(base_val), str(base_val))
+                            if labels is not None
                             else ("on" if base_val else "off"))
                 w.addItem(f"Same as base ({base_txt})", None)
-                if kind == "fill_mode":
-                    for code, txt in W.FILL_MODE_LABELS.items():
+                if labels is not None:
+                    for code, txt in labels.items():
                         w.addItem(txt, code)
                 else:
                     w.addItem("On", True)
@@ -328,7 +330,7 @@ class WhatIfDialog(QDialog):
         """Outline every field whose value differs from the base."""
         for key, _label, _unit, kind in W.TUNABLE_FIELDS:
             w = self._edits[key]
-            base = getattr(self._base, key, None)
+            base = W.base_value(self._base, key)
             if kind == "float":
                 self._mark(w, self._text_differs(w.text(), base, 1e-12))
             else:
@@ -376,11 +378,13 @@ class WhatIfDialog(QDialog):
                     raise ValueError(f"{label}: not a number ({text!r}).")
                 if key != "temperature_c" and val < 0:
                     raise ValueError(f"{label} must not be negative.")
-                if key in ("copper_resistivity_20c_microohm_cm",
-                           "conductive_fill_resistivity_ohm_mm",
-                           "heat_transfer_w_per_m2k") and val <= 0:
+                if (key in ("copper_resistivity_20c_microohm_cm",
+                            "conductive_fill_resistivity_ohm_mm",
+                            "heat_transfer_w_per_m2k")
+                        or key.startswith(W.FILL_RESISTIVITY_PREFIX)) \
+                        and val <= 0:
                     raise ValueError(f"{label} must be greater than 0.")
-                base = getattr(self._base, key, None)
+                base = W.base_value(self._base, key)
                 if base is not None and abs(val - float(base)) <= 1e-12:
                     continue
                 overrides[key] = float(val)
@@ -388,7 +392,7 @@ class WhatIfDialog(QDialog):
                 data = w.currentData()
                 if data is None:
                     continue
-                if data == getattr(self._base, key, None):
+                if data == W.base_value(self._base, key):
                     continue
                 overrides[key] = data
         thick: dict[int, float] = {}
@@ -1306,6 +1310,18 @@ class _WhatIfMixin:
                     idx = combo.findData(value)
                     if idx >= 0:
                         combo.setCurrentIndex(idx)
+            elif key.startswith(W.FILL_OVERRIDE_PREFIX):
+                combo = getattr(self, "_fill_override_combos", {}).get(
+                    key[len(W.FILL_OVERRIDE_PREFIX):])
+                if combo is not None:
+                    idx = combo.findData("" if value == "mode" else value)
+                    if idx >= 0:
+                        combo.setCurrentIndex(idx)
+            elif key.startswith(W.FILL_RESISTIVITY_PREFIX):
+                rho_edit = getattr(self, "_fill_override_rho_edits", {}).get(
+                    key[len(W.FILL_RESISTIVITY_PREFIX):])
+                if rho_edit is not None:
+                    rho_edit.setText(fmt(value))
             else:
                 chk = {
                     "electrothermal": "_settings_electrothermal_check",

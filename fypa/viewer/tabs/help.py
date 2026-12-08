@@ -316,8 +316,9 @@ sources and sinks on the Board instead.</p>
     ("Properties", """
 <p>Everything that defines this design's solve. <b>Left - Base
 properties:</b> what the real board is - physics (temperature, copper
-resistivity, via plating, electro-thermal), conductive via fill and
-per-layer copper thickness and resistivity, with mesh accuracy and the
+resistivity, via plating, electro-thermal), conductive via fill (with a
+fill override per via type, for blind and buried vias Altium cannot mark
+as filled) and per-layer copper thickness and resistivity, with mesh accuracy and the
 capacitor loop-inductance knobs under a collapsed <b>Advanced</b> section.
 Edited fields are outlined; <b>Re-run Solver</b> (or Solve) replaces the
 base result with one solved from the new values. To try alternatives

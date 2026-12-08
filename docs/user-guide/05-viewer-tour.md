@@ -153,8 +153,10 @@ The Properties tab holds everything that defines **this design's solve**.
   match your fabrication and operating conditions. *Physics* (board
   temperature, copper resistivity and temperature coefficient, via
   plating per via type, multi-pin coupling, the coupled electro-thermal
-  model, adaptive SMPS gain), *Conductive via fill* and *Stackup*
-  (per-layer copper thickness and resistivity). A collapsed *Advanced*
+  model, adaptive SMPS gain), *Conductive via fill*, *Fill override by
+  via type* (fill and fill resistivity per via type, for the blind and
+  buried vias Altium cannot mark as filled) and *Stackup* (per-layer
+  copper thickness and resistivity). A collapsed *Advanced*
   section holds *Mesh* (accuracy and speed, not physics) and the
   *Capacitor loop inductance* knobs. A changed field is outlined;
   **Re-run Solver** (or **Solve**) replaces the base result with one

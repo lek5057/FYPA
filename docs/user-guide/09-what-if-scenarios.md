@@ -36,8 +36,10 @@ blank to keep the base value, and fill in only what you want to try:
 
 - **Physics and vias:** board temperature, copper resistivity and its
   temperature coefficient, plating thickness for through, blind, buried and
-  micro vias, via fill mode and fill resistivity, the coupled
-  electro-thermal solve, its heat transfer coefficient and heat spreading.
+  micro vias, via fill mode and fill resistivity, the fill override and
+  fill resistivity per via type (*Use fill mode* removes an override the
+  base has), the coupled electro-thermal solve, its heat transfer
+  coefficient and heat spreading.
 - **Stackup:** each copper layer's thickness in µm, with ½ / 1 / 1½ / 2 /
   3 oz quick picks (and **Set every layer to…**), and its resistivity.
 

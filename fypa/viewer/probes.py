@@ -2423,6 +2423,9 @@ class _ProbeMixin:
             data = mode_combo.currentData()
             if isinstance(data, str):
                 kwargs["conductive_fill_mode"] = data
+        (kwargs["fill_override_by_kind"],
+         kwargs["fill_resistivity_by_kind_ohm_mm"]) = (
+            self._gather_fill_overrides())
         kwargs["layer_copper_resistivity_20c_microohm_cm"] = (
             self._gather_layer_resistivities())
         new_settings = _SolveSettings(**kwargs)

@@ -23,6 +23,45 @@ def _plating_summary(phys: dict) -> str:
     return plating_summary(phys)
 
 
+def _plane_connection_summary(counts) -> str:
+    """``direct 2 &middot; relief 14`` from the solve's
+    ``plane_via_connections``; "-" when no via meets a plane of its net (or
+    the solve predates the count)."""
+    if not isinstance(counts, dict):
+        return "-"
+    names = (("direct", "direct"), ("relief", "relief"),
+             ("no_connect", "no connect"))
+    parts = [f"{label} {int(counts.get(key, 0) or 0)}"
+             for key, label in names if counts.get(key)]
+    return " &middot; ".join(parts) if parts else "-"
+
+
+def _fill_override_summary(phys: dict) -> str:
+    """HTML summary of the per-type fill override a solve used, e.g.
+    ``blind filled (0.0172 mOhm.mm) - buried filled``; "none" when every
+    via type followed the fill mode (or the solve predates the override)."""
+    from fypa.altium.loader import (
+        FILL_OVERRIDE_KINDS,
+        clean_fill_overrides,
+        clean_fill_resistivities,
+    )
+    over = clean_fill_overrides(phys.get("fill_override_by_kind"))
+    rhos = clean_fill_resistivities(
+        phys.get("fill_resistivity_by_kind_ohm_mm"))
+    names = {"through": "through/PTH"}
+    parts: list[str] = []
+    for kind in FILL_OVERRIDE_KINDS:
+        if kind not in over and kind not in rhos:
+            continue
+        text = names.get(kind, kind) + " "
+        text += {"filled": "filled", "unfilled": "not filled"}.get(
+            over.get(kind, ""), "fill mode")
+        if kind in rhos and over.get(kind) != "unfilled":
+            text += f" ({rhos[kind] * 1.0e3:.3g} m&Omega;&middot;mm)"
+        parts.append(text)
+    return " &middot; ".join(parts) if parts else "none"
+
+
 def _format_properties_html(solution, metadata: dict | None,
                        expanded_directives: set[str] | frozenset[str] = frozenset(),
                        *,
@@ -195,6 +234,20 @@ def _format_properties_html(solution, metadata: dict | None,
                      f"plated barrel for filled vias "
                      f"({_esc(_FILL_MODE_REPORT_LABELS.get(phys.get('conductive_fill_mode', 'auto'), 'auto'))}) - "
                      f"<b>{cond_fill_count}</b> via(s) on this board.</td></tr>"
+                     f"<tr><th>Fill override by via type</th>"
+                     f"<td>{_fill_override_summary(phys)}</td>"
+                     f"<td class='muted'>Forces a via type filled or not "
+                     f"filled whatever the fill mode says, optionally with "
+                     f"its own fill resistivity (Altium cannot set fill on "
+                     f"blind or buried vias). PTH pads follow through.</td></tr>"
+                     f"<tr><th>Via-to-plane connections</th>"
+                     f"<td>{_plane_connection_summary(metadata.get('plane_via_connections'))}</td>"
+                     f"<td class='muted'>How vias join the internal planes of "
+                     f"their own net, from Altium's PlaneConnect rules (each "
+                     f"via carries the style its rules resolve to): direct = "
+                     f"solid copper to the via, relief = thermal spokes, no "
+                     f"connect = clearance only. One count per via and "
+                     f"plane.</td></tr>"
                      f"<tr><th>Multi-pin coupling resistance</th>"
                      f"<td class='num'>{phys.get('coupling_resistance_ohm', 0)*1000:.3f} mΩ</td>"
                      f"<td class='muted'>{_esc(phys.get('note_coupling_resistance', ''))}</td></tr>"

@@ -143,6 +143,17 @@ class RawVia:
     # no pad data; the Altium path leaves it empty. Such a layer gets no pad
     # disc and no barrel coupling - see :func:`via_connected_layers`.
     unconnected_layer_ids: tuple[int, ...] = ()
+    # How the via joins a same-net internal plane: PLANE_NO_CONNECT,
+    # PLANE_RELIEF or PLANE_DIRECT. Altium stores on each via the style its
+    # PlaneConnect rules resolve to (scope queries and priority already
+    # applied). None = not known (other importers): the board-wide fallback
+    # ``ExtractedProject.plane_via_connect_style`` applies.
+    plane_connect_style: int | None = None
+    # The via's own plane relief expansion and plane clearance (mm), as
+    # Altium caches them on the via from its rules; None = use the board's.
+    # On a negative plane both are measured from the drill hole's edge.
+    plane_relief_expansion_mm: float | None = None
+    plane_clearance_mm: float | None = None
 
 
 def via_connected_layers(v, span) -> list[int]:
@@ -205,6 +216,17 @@ class RawPad:
     # (KiCad's ``pinfunction``). Altium pin names come from the compiled
     # netlist instead, so this stays empty there.
     pin_name: str = ""
+    # How a through pad joins a same-net internal plane (PLANE_* style), and
+    # its thermal relief ``(air_gap_mm, conductor_width_mm, entries)``, from
+    # the pad's cached PlaneConnect values when Altium marks them valid.
+    # None = not known: the board-wide ``plane_pad_connect_style`` and
+    # ``plane_relief_*`` values apply.
+    plane_connect_style: int | None = None
+    plane_relief: tuple[float, float, int] | None = None
+    # The pad's cached relief expansion and plane clearance (mm, both from
+    # the drill hole's edge); None = the board's.
+    plane_relief_expansion_mm: float | None = None
+    plane_clearance_mm: float | None = None
 
 
 def slot_hole_geometry(pad) -> tuple[str, float, float, float] | None:
@@ -621,6 +643,21 @@ class ExtractedProject:
     plane_relief_air_gap_mm: float = 0.0
     plane_relief_conductor_width_mm: float = 0.0
     plane_relief_entries: int = 4
+    # Fallbacks for a through feature whose own record carries no plane
+    # connect style (PLANE_* codes): the highest-priority PlaneConnect rule
+    # scoped to All. ``plane_via_relief`` is the relief a via uses,
+    # ``(air_gap_mm, conductor_width_mm, entries)`` from the rules' VIA
+    # settings; None = the ``plane_relief_*`` values above.
+    plane_pad_connect_style: int = 1
+    plane_via_connect_style: int = 1
+    plane_via_relief: tuple[float, float, int] | None = None
+    # PlaneConnect "Expansion": the distance from the drill hole's edge to
+    # the inner edge of a relief's air gap (Altium measures plane reliefs
+    # and plane clearances from the hole: a through feature has no pad on a
+    # negative plane). Altium's default is 20 mil. ``plane_via_relief_
+    # expansion_mm`` is the vias' own (None = the same).
+    plane_relief_expansion_mm: float = 0.508
+    plane_via_relief_expansion_mm: float | None = None
     # Warnings the reader raised about the design file itself (e.g. a KiCad
     # board format FYPA was not checked against). ``load_project`` adds them
     # to the annotation warnings so they reach the Design issues panel.
@@ -900,6 +937,12 @@ def _extract_vias(pcb, ox_mm: float, oy_mm: float) -> tuple[RawVia, ...]:
             net_index=_net_index(v.net_index),
             ipc4761_via_type=int(getattr(v, "ipc4761_via_type", 0) or 0),
             fill_material=_via_fill_material(v),
+            plane_connect_style=_plane_style_code(
+                getattr(v, "plane_connect_style", None)),
+            plane_relief_expansion_mm=_positive_iu_mm(
+                getattr(v, "power_plane_relief_expansion", 0)),
+            plane_clearance_mm=_positive_iu_mm(
+                getattr(v, "power_plane_clearance", 0)),
         ))
     return tuple(out)
 
@@ -1010,6 +1053,7 @@ def _extract_pads(pcb, ox_mm: float, oy_mm: float) -> tuple[RawPad, ...]:
             slot_rotation_deg=float(getattr(p, 'slot_rotation', 0.0) or 0.0),
             layer_variations=_pad_layer_variations(
                 p, shape, width_mm, height_mm, corner_pct),
+            **_pad_plane_connect(p),
         ))
     return tuple(out)
 
@@ -1525,18 +1569,153 @@ def _parse_mil_value(s) -> float:
             return 0.0
 
 
-def _extract_plane_rules(pcb) -> dict[str, float]:
-    """Read the PlaneClearance (anti-pad) and PlaneConnect (thermal relief)
-    design rules into a small dict of mm values.
+# How a through feature joins a same-net internal plane (Altium's
+# PlaneConnectionStyle enum, as stored on vias and pads).
+PLANE_NO_CONNECT: int = 0
+PLANE_RELIEF: int = 1
+PLANE_DIRECT: int = 2
 
-    Falls back to Altium's defaults (20 mil clearance, 10 mil relief air gap /
-    conductor width, 4 spokes) when a rule is absent, so a board that relies on
-    implicit defaults still gets sensible plane geometry.
+
+def _plane_style_code(value) -> int | None:
+    """A PLANE_* code from a record's style byte or a rule's style text
+    ("Relief", "Direct", "NoConnect"); None when it is neither."""
+    if isinstance(value, str):
+        text = value.strip().lower().replace(" ", "").replace("_", "")
+        if text.startswith("relief"):
+            return PLANE_RELIEF
+        if text.startswith("direct"):
+            return PLANE_DIRECT
+        if text.startswith("noconnect") or text == "none":
+            return PLANE_NO_CONNECT
+        return None
+    try:
+        code = int(value)
+    except (TypeError, ValueError):
+        return None
+    return code if code in (PLANE_NO_CONNECT, PLANE_RELIEF,
+                            PLANE_DIRECT) else None
+
+
+def _iu_to_mm(value) -> float:
+    """Altium internal units (10000 per mil) to mm; 0.0 when unreadable."""
+    try:
+        return mils_to_mm(float(value) / 10000.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _positive_iu_mm(value) -> float | None:
+    """Internal units to mm, or None when not a positive value."""
+    mm = _iu_to_mm(value)
+    return mm if mm > 0.0 else None
+
+
+def _pad_plane_connect(p) -> dict[str, Any]:
+    """RawPad keyword args for the pad's own plane connection, read from the
+    PlaneConnect values Altium caches on the pad. A value counts only when
+    its validity byte says it came from the rules (1) or was set by hand (2).
+    """
+    def _valid(name: str) -> bool:
+        try:
+            return int(getattr(p, name, 0) or 0) in (1, 2)
+        except (TypeError, ValueError):
+            return False
+
+    out: dict[str, Any] = {}
+    if _valid("cache_plane_connection_valid"):
+        style = _plane_style_code(getattr(p, "plane_connection_style", None))
+        if style is not None:
+            out["plane_connect_style"] = style
+    if (_valid("cache_relief_air_gap_valid")
+            and _valid("cache_relief_conductor_width_valid")
+            and _valid("cache_relief_entries_valid")):
+        gap = _iu_to_mm(getattr(p, "cache_relief_air_gap", 0))
+        width = _iu_to_mm(getattr(p, "cache_relief_conductor_width", 0))
+        try:
+            entries = int(getattr(p, "cache_relief_entries", 0) or 0)
+        except (TypeError, ValueError):
+            entries = 0
+        if gap > 0.0 and width > 0.0 and entries > 0:
+            out["plane_relief"] = (gap, width, entries)
+    if _valid("cache_power_plane_relief_expansion_valid"):
+        expansion = _positive_iu_mm(
+            getattr(p, "cache_power_plane_relief_expansion", 0))
+        if expansion is not None:
+            out["plane_relief_expansion_mm"] = expansion
+    # Altium keeps no valid flag for this one; a positive value is what its
+    # own IPC-2581 export uses, so do the same.
+    clearance = _positive_iu_mm(getattr(p, "cache_power_plane_clearance", 0))
+    if clearance is not None:
+        out["plane_clearance_mm"] = clearance
+    return out
+
+
+def _rule_priority(rule) -> int:
+    """Altium rule priority: 1 is the highest. A missing one sorts last."""
+    p = getattr(rule, "priority", None)
+    return p if isinstance(p, int) and p > 0 else 1 << 30
+
+
+def _rule_is_all(rule) -> bool:
+    scope = getattr(rule, "scope1", None)
+    if scope is not None and getattr(scope, "is_all", False):
+        return True
+    text = str(getattr(rule, "scope1_expression", "") or "").strip()
+    return text == "" or text.upper() == "ALL"
+
+
+def _connect_setting(rule, kind: str):
+    """The rule's connect settings for ``kind`` ("PAD" or "VIA"): its own
+    block when the rule has one (Altium's advanced mode), else DEFAULT."""
+    settings = getattr(rule, "connect_settings", None) or {}
+    return (settings.get(kind) or settings.get("DEFAULT")
+            or next(iter(settings.values()), None))
+
+
+def _expansion_of(cs) -> float | None:
+    if cs is None:
+        return None
+    v = _parse_mil_value(getattr(cs, "relief_expansion", ""))
+    return v if v > 0.0 else None
+
+
+def _relief_of(cs) -> tuple[float, float, int] | None:
+    if cs is None:
+        return None
+    gap = _parse_mil_value(getattr(cs, "relief_air_gap", ""))
+    width = _parse_mil_value(getattr(cs, "relief_conductor_width", ""))
+    try:
+        entries = int(str(getattr(cs, "relief_entries", "") or 4))
+    except (TypeError, ValueError):
+        entries = 4
+    if gap <= 0.0 or width <= 0.0:
+        return None
+    return gap, width, entries
+
+
+def _extract_plane_rules(pcb) -> dict[str, Any]:
+    """Read the PlaneClearance (anti-pad) and PlaneConnect (plane connection)
+    design rules.
+
+    Returns the clearance, the pad relief (``air_gap_mm``, ``conductor_mm``,
+    ``entries``), the via relief (``via_relief``) and the fallback connect
+    styles for pads and vias (``pad_style``, ``via_style``). Rules are taken
+    in Altium priority order (1 first):
+
+    * the fallback style is the highest-priority enabled rule scoped to All.
+      It only applies to a feature whose own record carries no style - Altium
+      stores the resolved style on every via and through pad, so scoped
+      rules (``IsVia``, ``InNet(...)``, queries) are honoured through that.
+    * a relief's sizes come from the highest-priority rule whose setting for
+      that kind is Relief. A board with one relief rule gets it exactly.
+
+    Falls back to Altium's defaults (20 mil clearance, Relief with 10 mil air
+    gap / conductor width, 4 spokes) when a rule is absent, so a board that
+    relies on implicit defaults still gets sensible plane geometry.
     """
     clearance_mm = mils_to_mm(20.0)
-    air_gap_mm = mils_to_mm(10.0)
-    conductor_mm = mils_to_mm(10.0)
-    entries = 4
+    default_relief = (mils_to_mm(10.0), mils_to_mm(10.0), 4)
+    connect_rules: list = []
     for r in getattr(pcb, "rules", ()) or ():
         if not getattr(r, "enabled", True):
             continue
@@ -1546,24 +1725,42 @@ def _extract_plane_rules(pcb) -> dict[str, float]:
             if v > 0.0:
                 clearance_mm = v
         elif kind == "PlaneConnect":
-            settings = getattr(r, "connect_settings", None) or {}
-            cs = settings.get("DEFAULT") or next(iter(settings.values()), None)
-            if cs is not None:
-                ag = _parse_mil_value(getattr(cs, "relief_air_gap", ""))
-                cw = _parse_mil_value(getattr(cs, "relief_conductor_width", ""))
-                if ag > 0.0:
-                    air_gap_mm = ag
-                if cw > 0.0:
-                    conductor_mm = cw
-                try:
-                    entries = int(str(getattr(cs, "relief_entries", "") or 4))
-                except (TypeError, ValueError):
-                    entries = 4
+            connect_rules.append(r)
+    connect_rules.sort(key=_rule_priority)
+
+    def _style(kind: str) -> int:
+        for r in connect_rules:
+            if _rule_is_all(r):
+                cs = _connect_setting(r, kind)
+                code = _plane_style_code(getattr(cs, "connect_style", ""))
+                return PLANE_RELIEF if code is None else code
+        return PLANE_RELIEF
+
+    def _relief_rule(kind: str):
+        for r in connect_rules:
+            cs = _connect_setting(r, kind)
+            code = _plane_style_code(getattr(cs, "connect_style", ""))
+            if code in (None, PLANE_RELIEF) and _relief_of(cs) is not None:
+                return cs
+        return None
+
+    def _relief(kind: str) -> tuple[float, float, int]:
+        return _relief_of(_relief_rule(kind)) or default_relief
+
+    def _expansion(kind: str) -> float:
+        return _expansion_of(_relief_rule(kind)) or mils_to_mm(20.0)
+
+    pad_relief = _relief("PAD")
     return {
         "clearance_mm": clearance_mm,
-        "air_gap_mm": air_gap_mm,
-        "conductor_mm": conductor_mm,
-        "entries": float(entries),
+        "air_gap_mm": pad_relief[0],
+        "conductor_mm": pad_relief[1],
+        "entries": float(pad_relief[2]),
+        "via_relief": _relief("VIA"),
+        "expansion_mm": _expansion("PAD"),
+        "via_expansion_mm": _expansion("VIA"),
+        "pad_style": _style("PAD"),
+        "via_style": _style("VIA"),
     }
 
 
@@ -2615,7 +2812,7 @@ def _save_two_part_cache(path: Path, fingerprint, payload, label: str) -> None:
              path.stat().st_size / 1e6, time.monotonic() - t0)
 
 
-def _plane_rule_kwargs(pcb) -> dict[str, float | int]:
+def _plane_rule_kwargs(pcb) -> dict[str, Any]:
     """Plane modelling rules as ExtractedProject keyword args (empty-safe)."""
     rules = _extract_plane_rules(pcb)
     return {
@@ -2623,6 +2820,11 @@ def _plane_rule_kwargs(pcb) -> dict[str, float | int]:
         "plane_relief_air_gap_mm": rules["air_gap_mm"],
         "plane_relief_conductor_width_mm": rules["conductor_mm"],
         "plane_relief_entries": int(rules["entries"]),
+        "plane_pad_connect_style": int(rules["pad_style"]),
+        "plane_via_connect_style": int(rules["via_style"]),
+        "plane_via_relief": rules["via_relief"],
+        "plane_relief_expansion_mm": rules["expansion_mm"],
+        "plane_via_relief_expansion_mm": rules["via_expansion_mm"],
     }
 
 

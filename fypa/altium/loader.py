@@ -58,6 +58,9 @@ from fypa.altium_geometry import (
     build_layer_geometries,
     build_per_net_geometry_layers_split,
 )
+from fypa.altium_geometry import (
+    plane_via_connection_counts as _plane_via_connection_counts,
+)
 from pdnsolver import problem as _pp
 
 from fypa.altium import diode_curve as _diode_curve
@@ -162,6 +165,51 @@ CONDUCTIVE_FILL_RESISTIVITY_OHM_MM: float = 5.0e-3
 # Overridable from the viewer's Settings tab; "all"/"none" use the
 # CONDUCTIVE_FILL_RESISTIVITY_OHM_MM value above for the fill-rod.
 CONDUCTIVE_FILL_MODE: str = "auto"
+
+# Fill override per via type, applied on top of CONDUCTIVE_FILL_MODE.
+# Altium cannot put an IPC-4761 fill row on a blind or buried via, so "auto"
+# never sees one as filled, and "all" / "none" would change the through vias
+# too. These maps let one via type be set on its own:
+#   FILL_OVERRIDE_BY_KIND: kind -> "filled" or "unfilled". A kind not in the
+#       map follows CONDUCTIVE_FILL_MODE.
+#   FILL_RESISTIVITY_BY_KIND_OHM_MM: kind -> fill-rod resistivity for that
+#       kind's filled vias. A kind not in the map uses
+#       CONDUCTIVE_FILL_RESISTIVITY_OHM_MM.
+# Kinds are FILL_OVERRIDE_KINDS; a plated through-hole pad follows "through",
+# as it does for plating. Both maps empty (the default) leave every via as
+# the fill mode says. Overridable from the viewer's Settings tab.
+FILL_OVERRIDE_KINDS: tuple[str, ...] = ("through", "blind", "buried", "micro")
+FILL_OVERRIDE_VALUES: tuple[str, ...] = ("filled", "unfilled")
+FILL_OVERRIDE_BY_KIND: dict[str, str] = {}
+FILL_RESISTIVITY_BY_KIND_OHM_MM: dict[str, float] = {}
+
+
+def clean_fill_overrides(raw) -> dict[str, str]:
+    """A fill-override map with only known kinds and values; anything else
+    (an unknown kind, a typo, a non-dict) is dropped."""
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()
+            if k in FILL_OVERRIDE_KINDS and v in FILL_OVERRIDE_VALUES}
+
+
+def clean_fill_resistivities(raw) -> dict[str, float]:
+    """A per-kind fill-resistivity map with only known kinds and finite,
+    positive values; anything else is dropped (the kind then uses the
+    board-wide fill resistivity)."""
+    out: dict[str, float] = {}
+    if not isinstance(raw, dict):
+        return out
+    for k, v in raw.items():
+        if k not in FILL_OVERRIDE_KINDS:
+            continue
+        try:
+            rho = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(rho) and rho > 0.0:
+            out[str(k)] = rho
+    return out
 
 # Multi-pin terminal coupling. Padne requires each terminal pin to have its
 # own NodeID; pins belonging to the same terminal are tied together via small
@@ -271,6 +319,12 @@ class SolveSettings:
     # Conductive-fill override: "auto" (per-via from Altium IPC-4761 data),
     # "all" (force every via filled), or "none" (force none filled).
     conductive_fill_mode: str = CONDUCTIVE_FILL_MODE
+    # Fill override per via type (see FILL_OVERRIDE_BY_KIND): kind ->
+    # "filled" / "unfilled", and kind -> fill resistivity (Ohm.mm). Empty:
+    # every via follows the two settings above.
+    fill_override_by_kind: dict[str, str] = field(default_factory=dict)
+    fill_resistivity_by_kind_ohm_mm: dict[str, float] = field(
+        default_factory=dict)
     # Scale multi-pin star coupling R inversely with pad area.
     area_weighted_pin_coupling: bool = AREA_WEIGHTED_PIN_COUPLING
     # Meshing
@@ -372,6 +426,10 @@ class SolveSettings:
             self.conductive_fill_resistivity_ohm_mm
         )
         globals()["CONDUCTIVE_FILL_MODE"] = self.conductive_fill_mode
+        globals()["FILL_OVERRIDE_BY_KIND"] = clean_fill_overrides(
+            self.fill_override_by_kind)
+        globals()["FILL_RESISTIVITY_BY_KIND_OHM_MM"] = (
+            clean_fill_resistivities(self.fill_resistivity_by_kind_ohm_mm))
         globals()["AREA_WEIGHTED_PIN_COUPLING"] = bool(
             self.area_weighted_pin_coupling
         )
@@ -429,6 +487,11 @@ class SolveSettings:
         mode = phys.get("conductive_fill_mode")
         if isinstance(mode, str) and mode in ("auto", "all", "none"):
             s.conductive_fill_mode = mode
+        # Solves from before the per-type override have no keys: no override.
+        s.fill_override_by_kind = clean_fill_overrides(
+            phys.get("fill_override_by_kind"))
+        s.fill_resistivity_by_kind_ohm_mm = clean_fill_resistivities(
+            phys.get("fill_resistivity_by_kind_ohm_mm"))
         if "area_weighted_pin_coupling" in phys:
             s.area_weighted_pin_coupling = bool(
                 phys["area_weighted_pin_coupling"]
@@ -1433,6 +1496,37 @@ def _resolve_conductive_fill(
     return _is_conductive_fill(ipc4761_via_type, fill_material)
 
 
+def _fill_for_via(
+    ipc4761_via_type: int, fill_material: str, kind: str,
+    mode: str | None = None,
+    resistivity_ohm_mm: float | None = None,
+    override_by_kind: dict[str, str] | None = None,
+    resistivity_by_kind_ohm_mm: dict[str, float] | None = None,
+) -> tuple[bool, float]:
+    """``(is_filled, fill_resistivity_ohm_mm)`` for one via or PTH pad.
+
+    The via type's entry in the per-type override, if any, decides whether
+    it is filled; otherwise the fill mode does, through
+    :func:`_resolve_conductive_fill`. The resistivity is the type's own
+    override, else the board-wide fill resistivity. A ``"pth"`` pad uses
+    the ``"through"`` entries. Arguments left ``None`` read the module
+    globals now, so a Settings-tab re-run picks up the patched values."""
+    if override_by_kind is None:
+        override_by_kind = FILL_OVERRIDE_BY_KIND
+    if resistivity_by_kind_ohm_mm is None:
+        resistivity_by_kind_ohm_mm = FILL_RESISTIVITY_BY_KIND_OHM_MM
+    if resistivity_ohm_mm is None:
+        resistivity_ohm_mm = CONDUCTIVE_FILL_RESISTIVITY_OHM_MM
+    key = "through" if kind == "pth" else kind
+    forced = override_by_kind.get(key)
+    if forced in FILL_OVERRIDE_VALUES:
+        is_filled = forced == "filled"
+    else:
+        is_filled = _resolve_conductive_fill(
+            ipc4761_via_type, fill_material, mode)
+    return is_filled, resistivity_by_kind_ohm_mm.get(key, resistivity_ohm_mm)
+
+
 # Friendly IPC-4761 type labels for display. Falls back to "Type {n}" /
 # "-" for unknown / NONE values. Kept here so the viewer's Vias tab and
 # any other surface can share the exact same strings.
@@ -1487,6 +1581,8 @@ def _coupling_networks(
     plating_thickness_mm: float | None = None,
     conductive_fill_resistivity_ohm_mm: float | None = None,
     conductive_fill_mode: str | None = None,
+    fill_override_by_kind: dict[str, str] | None = None,
+    fill_resistivity_by_kind_ohm_mm: dict[str, float] | None = None,
 ) -> tuple[list[_pp.Network], list[dict]]:
     """Build small-Resistor networks coupling adjacent enabled copper layers
     at each through-hole / via location.
@@ -1515,6 +1611,10 @@ def _coupling_networks(
         conductive_fill_resistivity_ohm_mm = CONDUCTIVE_FILL_RESISTIVITY_OHM_MM
     if conductive_fill_mode is None:
         conductive_fill_mode = CONDUCTIVE_FILL_MODE
+    if fill_override_by_kind is None:
+        fill_override_by_kind = FILL_OVERRIDE_BY_KIND
+    if fill_resistivity_by_kind_ohm_mm is None:
+        fill_resistivity_by_kind_ohm_mm = FILL_RESISTIVITY_BY_KIND_OHM_MM
     networks: list[_pp.Network] = []
     # Sites bucketed by net - the unit the coverage batch works over.
     _sites_by_net: dict[int, list] = {}
@@ -1610,12 +1710,12 @@ def _coupling_networks(
             else:
                 skipped_missing_layer += 1
             continue
-        is_conductive_fill = _resolve_conductive_fill(
-            site.ipc4761_via_type, site.fill_material, conductive_fill_mode,
+        is_conductive_fill, site_fill_rho = _fill_for_via(
+            site.ipc4761_via_type, site.fill_material, site.kind,
+            conductive_fill_mode, conductive_fill_resistivity_ohm_mm,
+            fill_override_by_kind, fill_resistivity_by_kind_ohm_mm,
         )
-        fill_rho = (
-            conductive_fill_resistivity_ohm_mm if is_conductive_fill else None
-        )
+        fill_rho = site_fill_rho if is_conductive_fill else None
         # The plated wall ties the whole drill circle to one potential on
         # each layer, so the hop lands on that circle (an equipotential
         # patch), not on a point at the centre. A point contact adds a
@@ -3321,6 +3421,12 @@ def build_solve_metadata(
         )
         ipc_type = int(getattr(v, "ipc4761_via_type", 0) or 0)
         fill_mat = str(getattr(v, "fill_material", "") or "")
+        # through / blind / buried / micro - the same classification
+        # the coupling sites pick their plating and fill override from.
+        via_kind = _classify_via(
+            v.layer_start, v.layer_end,
+            _via_pad_layer_span(v.layer_start, v.layer_end, enabled),
+            enabled, float(v.hole_diameter_mm))
         vias.append({
             "x_mm": v.center.x,
             "y_mm": v.center.y,
@@ -3329,19 +3435,15 @@ def build_solve_metadata(
             "hole_diameter_mm": v.hole_diameter_mm,
             "layer_start": v.layer_start,
             "layer_end": v.layer_end,
-            # through / blind / buried / micro - the same classification
-            # the coupling sites pick their plating from.
-            "via_kind": _classify_via(
-                v.layer_start, v.layer_end,
-                _via_pad_layer_span(v.layer_start, v.layer_end, enabled),
-                enabled, float(v.hole_diameter_mm)),
+            "via_kind": via_kind,
             "unconnected_layer_ids": [
                 int(i) for i in getattr(v, "unconnected_layer_ids", ())],
             "segments": site_segments,
             "ipc4761_via_type": ipc_type,
             "ipc4761_label": ipc4761_label(ipc_type, fill_mat),
             "fill_material": fill_mat,
-            "is_conductive_fill": _resolve_conductive_fill(ipc_type, fill_mat),
+            "is_conductive_fill": _fill_for_via(
+                ipc_type, fill_mat, via_kind)[0],
         })
 
     # Plated through-hole pads - same coupling-site treatment as vias in the
@@ -3400,7 +3502,9 @@ def build_solve_metadata(
                 "ipc4761_via_type": 0,
                 "ipc4761_label": "-",
                 "fill_material": "",
-                "is_conductive_fill": False,
+                # Same answer the coupling site got: a PTH pad has no
+                # IPC-4761 data, so only "all" or a Through override fills it.
+                "is_conductive_fill": _fill_for_via(0, "", "pth")[0],
             }
             pth_rec.update(_slot_record_fields(p))
             pths.append(pth_rec)
@@ -3774,6 +3878,9 @@ def build_solve_metadata(
         # via): the What-If via punch tool's default repour clearance.
         "plane_clearance_mm": float(getattr(proj, "plane_clearance_mm", 0.0)
                                     or 0.0),
+        # How vias join the internal planes of their own net (Altium
+        # PlaneConnect: direct / relief / no_connect), for the design report.
+        "plane_via_connections": _plane_via_connection_counts(proj),
         "stackup": stackup_rows,
         "physics_constants": {
             # Read the *current* module-level values so a Settings-tab
@@ -3818,6 +3925,9 @@ def build_solve_metadata(
             "conductive_fill_resistivity_ohm_mm":
                 CONDUCTIVE_FILL_RESISTIVITY_OHM_MM,
             "conductive_fill_mode": CONDUCTIVE_FILL_MODE,
+            "fill_override_by_kind": dict(FILL_OVERRIDE_BY_KIND),
+            "fill_resistivity_by_kind_ohm_mm":
+                dict(FILL_RESISTIVITY_BY_KIND_OHM_MM),
             "note_via_resistance": (
                 "Per-via inter-layer resistance is computed from the via's "
                 "drill diameter, the plating thickness for its type above "
@@ -3827,7 +3937,10 @@ def build_solve_metadata(
                 "Vias with an IPC-4761 conductive fill (copper / silver paste "
                 "and the like) add a parallel fill-rod resistor of resistivity "
                 "conductive_fill_resistivity_ohm_mm, so R_hop = R_wall || "
-                "R_fill. Hops where the geometry is unknown fall back to "
+                "R_fill. fill_override_by_kind forces a via type filled or "
+                "unfilled regardless of the fill mode, and "
+                "fill_resistivity_by_kind_ohm_mm sets that type's fill "
+                "resistivity (PTH pads follow 'through'). Hops where the geometry is unknown fall back to "
                 "fallback_via_resistance_ohm."
             ),
             "note_coupling_resistance": (

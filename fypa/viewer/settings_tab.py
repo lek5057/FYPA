@@ -1063,6 +1063,7 @@ class _SettingsTabMixin:
 
         # ----- Conductive via fill group -----
         outer.addWidget(self._build_conductive_fill_box())
+        outer.addWidget(self._build_fill_override_box())
 
         # ----- Stackup copper-thickness group -----
         outer.addWidget(self._build_stackup_settings_box())
@@ -1509,6 +1510,165 @@ class _SettingsTabMixin:
             combo.setCurrentIndex(target)
             combo.blockSignals(False)
 
+    # Via types the per-type fill override covers (loader
+    # FILL_OVERRIDE_KINDS), with their row labels, and the choices per row:
+    # (label, SolveSettings.fill_override_by_kind value; "" = no override).
+    _FILL_OVERRIDE_ROWS: tuple[tuple[str, str], ...] = (
+        ("through", "Through / PTH"),
+        ("blind", "Blind"),
+        ("buried", "Buried"),
+        ("micro", "Micro"),
+    )
+    _FILL_OVERRIDE_CHOICES: tuple[tuple[str, str], ...] = (
+        ("Use fill mode", ""),
+        ("Filled", "filled"),
+        ("Not filled", "unfilled"),
+    )
+
+    def _fill_resistivity_unit(self) -> str:
+        """The unit text of the Conductive fill resistivity field."""
+        for key, _label, unit, _tip in self._SETTINGS_FIELDS:
+            if key == "conductive_fill_resistivity_ohm_mm":
+                return unit
+        return "Ohm.mm"
+
+    def _build_fill_override_box(self) -> QGroupBox:
+        """Build the "Fill override by via type" group: per via type, a fill
+        choice (use the fill mode / filled / not filled) and an optional fill
+        resistivity.
+
+        Altium cannot put an IPC-4761 fill row on a blind or buried via, so
+        the fill mode alone cannot describe a board whose blind / buried
+        vias are filled. The override sits beside the fill mode and leaves
+        it alone: a row left at "Use fill mode" with a blank resistivity
+        changes nothing."""
+        from fypa.altium.loader import (
+            clean_fill_overrides,
+            clean_fill_resistivities,
+        )
+        overrides = clean_fill_overrides(
+            getattr(self._solve_settings, "fill_override_by_kind", None))
+        rhos = clean_fill_resistivities(getattr(
+            self._solve_settings, "fill_resistivity_by_kind_ohm_mm", None))
+        t = _T()
+        unit = self._fill_resistivity_unit()
+
+        box = QGroupBox("Fill override by via type")
+        form = QFormLayout(box)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        note = QLabel(
+            "Altium cannot set fill on blind or buried vias. Set a via type "
+            "here to override the fill mode above for that type only. A "
+            "blank resistivity uses the fill resistivity above.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"QLabel {{ color: {t['fg_hint']}; }}")
+        form.addRow(note)
+
+        self._fill_override_combos: dict[str, QComboBox] = {}
+        self._fill_override_rho_edits: dict[str, QLineEdit] = {}
+        for kind, label in self._FILL_OVERRIDE_ROWS:
+            combo = QComboBox()
+            for text, code in self._FILL_OVERRIDE_CHOICES:
+                combo.addItem(text, code)
+            idx = combo.findData(overrides.get(kind, ""))
+            combo.setCurrentIndex(max(idx, 0))
+            combo.setToolTip(
+                f"{label} vias: 'Use fill mode' follows the fill mode above; "
+                "'Filled' / 'Not filled' force every via of this type, "
+                "whatever the design's IPC-4761 data or the fill mode says."
+                + (" Plated through-hole pads follow this row."
+                   if kind == "through" else ""))
+            self._fit_combo_width(combo)
+            edit = QLineEdit(self._fmt_settings_value(rhos[kind])
+                             if kind in rhos else "")
+            edit.setValidator(_numeric_validator(self))
+            edit.setPlaceholderText("same as above")
+            edit.setMinimumWidth(110)
+            edit.setMaximumWidth(160)
+            edit.setToolTip(
+                f"Fill resistivity for filled {label} vias, e.g. ~1.7e-5 "
+                "for copper-filled microvias. Blank = the Conductive fill "
+                "resistivity above.")
+            combo.currentIndexChanged.connect(
+                self._apply_fill_override_enabled)
+            combo.currentIndexChanged.connect(self._on_settings_field_changed)
+            edit.textChanged.connect(self._on_settings_field_changed)
+            self._fill_override_combos[kind] = combo
+            self._fill_override_rho_edits[kind] = edit
+
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(combo)
+            row.addSpacing(12)
+            rho_lbl = QLabel("Resistivity")
+            rho_lbl.setStyleSheet(f"QLabel {{ color: {t['fg']}; }}")
+            row.addWidget(rho_lbl)
+            row.addWidget(edit)
+            unit_lbl = QLabel(unit)
+            unit_lbl.setStyleSheet(f"QLabel {{ color: {t['fg_muted']}; }}")
+            row.addWidget(unit_lbl)
+            row.addStretch(1)
+            holder = QWidget()
+            holder.setLayout(row)
+            label_widget = QLabel(label)
+            label_widget.setStyleSheet(f"QLabel {{ color: {t['fg']}; }}")
+            form.addRow(label_widget, holder)
+        self._apply_fill_override_enabled()
+        return box
+
+    def _apply_fill_override_enabled(self, *_args) -> None:
+        """Grey out a via type's resistivity when it is forced unfilled
+        (no fill, so the value is irrelevant)."""
+        edits = getattr(self, "_fill_override_rho_edits", {})
+        for kind, combo in getattr(self, "_fill_override_combos", {}).items():
+            edit = edits.get(kind)
+            if edit is not None:
+                edit.setEnabled(combo.currentData() != "unfilled")
+
+    def _gather_fill_overrides(self) -> tuple[dict[str, str],
+                                              dict[str, float]]:
+        """``(fill_override_by_kind, fill_resistivity_by_kind_ohm_mm)`` from
+        the Fill override group. When the group was never built, the
+        current solve's maps are kept so a re-run doesn't drop them. Raises
+        ``ValueError`` on an un-parseable or non-positive resistivity."""
+        from fypa.altium.loader import (
+            clean_fill_overrides,
+            clean_fill_resistivities,
+        )
+        combos = getattr(self, "_fill_override_combos", None)
+        if combos is None:
+            settings = getattr(self, "_solve_settings", None)
+            return (
+                clean_fill_overrides(
+                    getattr(settings, "fill_override_by_kind", None)),
+                clean_fill_resistivities(
+                    getattr(settings, "fill_resistivity_by_kind_ohm_mm",
+                            None)),
+            )
+        overrides = {kind: str(combo.currentData())
+                     for kind, combo in combos.items()
+                     if combo.currentData()}
+        labels = dict(self._FILL_OVERRIDE_ROWS)
+        rhos: dict[str, float] = {}
+        for kind, edit in getattr(
+                self, "_fill_override_rho_edits", {}).items():
+            text = edit.text().strip()
+            if not text:
+                continue
+            name = labels.get(kind, kind)
+            try:
+                rho = self._parse_settings_value(text)
+            except ValueError:
+                raise ValueError(
+                    f"{name} fill resistivity: not a number ({text!r})")
+            if rho <= 0.0:
+                raise ValueError(f"{name} fill resistivity must be > 0")
+            rhos[kind] = float(rho)
+        return overrides, rhos
+
     def _build_appearance_settings_box(self) -> QWidget:
         """Theme picker (Dark / Light). The choice is persisted via
         :func:`save_theme_mode` and applied to the running QApplication
@@ -1673,6 +1833,12 @@ class _SettingsTabMixin:
             if idx >= 0:
                 mode_combo.setCurrentIndex(idx)
             self._apply_fill_mode_enabled()
+        # Fill override by via type: none, every type follows the fill mode.
+        for combo in getattr(self, "_fill_override_combos", {}).values():
+            combo.setCurrentIndex(0)
+        for edit in getattr(self, "_fill_override_rho_edits", {}).values():
+            edit.setText("")
+        self._apply_fill_override_enabled()
         # Restore stackup copper-thickness fields to metadata defaults.
         for (edit, original_mm) in getattr(
                 self, "_stackup_thickness_edits", {}).values():
@@ -1757,6 +1923,31 @@ class _SettingsTabMixin:
             dirty = mode_combo.currentData() != getattr(
                 self._solve_settings, "conductive_fill_mode", "auto")
             mark(mode_combo, dirty)
+            any_dirty = any_dirty or dirty
+
+        base_over = dict(getattr(
+            self._solve_settings, "fill_override_by_kind", None) or {})
+        for kind, combo in getattr(self, "_fill_override_combos", {}).items():
+            dirty = (combo.currentData() or "") != base_over.get(kind, "")
+            mark(combo, dirty)
+            any_dirty = any_dirty or dirty
+        base_rho = dict(getattr(
+            self._solve_settings, "fill_resistivity_by_kind_ohm_mm",
+            None) or {})
+        for kind, edit in getattr(
+                self, "_fill_override_rho_edits", {}).items():
+            text = edit.text().strip()
+            baseline = base_rho.get(kind)
+            if not text:
+                dirty = baseline is not None
+            else:
+                try:
+                    val = self._parse_settings_value(text)
+                    dirty = (val <= 0.0 or baseline is None
+                             or abs(val - float(baseline)) > 1e-12)
+                except ValueError:
+                    dirty = True
+            mark(edit, dirty)
             any_dirty = any_dirty or dirty
 
         for key, baseline in (

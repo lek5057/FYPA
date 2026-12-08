@@ -134,6 +134,36 @@ The classifier and per-hop helper live in
 [fypa/altium/loader.py](../fypa/altium/loader.py) (`_is_conductive_fill`
 and `_barrel_segment_resistance_ohm`).
 
+### Fill override by via type
+
+Altium cannot put an IPC-4761 fill row on a blind or buried via, so the
+classifier above never sees one as filled. The *Fill mode* setting
+(Auto / Force all / Force none) cannot fix that on its own: forcing every
+via filled changes the through vias too.
+
+The **Fill override by via type** group, under *Conductive via fill* in the
+Settings, sits beside the fill mode and leaves it unchanged. It has one row
+per via type - Through / PTH, Blind, Buried and Micro, the same types as
+[Plating by via type](#plating-by-via-type):
+
+* **Fill:** *Use fill mode* (the default) leaves the type to the fill mode
+  and the classifier. *Filled* treats every via of that type as
+  conductively filled, and *Not filled* treats none as filled, whatever the
+  IPC-4761 data or the fill mode says.
+* **Resistivity:** blank (the default) uses *Conductive fill resistivity*.
+  A value replaces it for every filled via of that type, whether the
+  override or the fill mode filled it. For example, a board with
+  copper-filled blind and buried vias and silver-epoxy through vias sets
+  Blind and Buried to *Filled* at about 1.7e-5 Ohm.mm and keeps the
+  through vias on the fill mode.
+
+Component plated through-holes follow the Through / PTH row, as they do for
+plating. With every row at its default the solve is identical to one
+without the override. The overrides a solve used are saved with it, listed
+in the design report's physics constants, and reflected in the Vias tab's
+fill flag. What-Ifs can change them per type too. The decision is made in
+`_fill_for_via` in [fypa/altium/loader.py](../fypa/altium/loader.py).
+
 ### How much does it actually move R?
 
 For a 0.3 mm drill, 1 mm hop, 25 µm plating:
@@ -165,6 +195,7 @@ resistivity is within an order of magnitude of copper.
 | IPC-4761 fill type               | Altium via record (`ipc4761_via_type`)                                       | No (set in Altium PCB)                                      |
 | Fill material string             | Altium via-structure FILLING row (`material`)                                | No (set in Altium PCB)                                      |
 | `ρ_fill` - conductive fill ρ    | Settings tab → *Conductive fill resistivity* (default 5×10⁻³ Ω·mm)           | **Yes**                                                     |
+| Fill and `rho_fill` per via type | Settings tab > *Fill override by via type* (default: none, see [Fill override by via type](#fill-override-by-via-type)) | **Yes** |
 
 Concretely, all of these answers are "yes":
 
@@ -235,6 +266,50 @@ assumed span of *every enabled copper layer* (Altium pads do not carry an
 explicit blind/buried span). See `_via_through_holes` at
 [fypa/altium/loader.py:977-1012](../fypa/altium/loader.py#L977-L1012).
 
+### Vias on internal planes (PlaneConnect)
+
+Altium internal planes are negative layers: the file stores the gaps, not
+the copper. FYPA builds each plane's copper itself
+(`_plane_sheet_polygon` in
+[fypa/altium_geometry.py](../fypa/altium_geometry.py)): the board outline
+inset by the plane pullback, flooded with the plane's net, with an
+anti-pad around every via and through pad of another net.
+
+A through feature has **no pad on a negative plane**: every size is
+measured from the drill hole, as Altium draws it (and as its IPC-2581
+export writes it). So the anti-pad is the hole plus the PlaneClearance,
+and a relief's air gap starts at the hole plus the PlaneConnect
+*Expansion* (default 20 mil), not at the edge of the via pad. Altium
+caches the expansion and clearance on every via and pad, and FYPA uses
+those values. No pad or via disc is added on a plane layer, so a via of
+another net leaves no island of its own copper inside the anti-pad.
+
+A via or through pad of the plane's **own** net joins it the way Altium's
+PlaneConnect rules say:
+
+| Style      | Plane copper around the feature                                   | Effect on the hop                         |
+|------------|-------------------------------------------------------------------|-------------------------------------------|
+| Direct     | Solid, right up to the via or pad                                 | Current spreads straight into the plane   |
+| Relief     | Solid out to hole + Expansion, then an air-gap ring bridged by relief spokes (width, gap and count from the rule) | Current is funnelled through the spokes |
+| No Connect | The same anti-pad as a foreign net, and no copper on that plane  | The via does not couple to the plane      |
+
+Altium stores on every via, and on every through pad, the style its rules
+resolve to, after the rules' scopes (`IsVia`, `InNet(...)`, queries such
+as `AsMM(ViaDiameter) = 1.27`) and priorities are applied. FYPA uses that
+stored style, so a rule scoped to some vias works without FYPA evaluating
+the query. A pad's style and relief sizes are used when Altium marks them
+valid. A via's relief sizes come from the highest-priority rule that
+gives vias a Relief connection, using its via settings when the rule has
+separate pad and via settings. A feature with no stored style falls back
+to the highest-priority rule scoped to All.
+
+The design report's physics constants count the joins
+(*Via-to-plane connections*, one per via and same-net plane).
+
+**Before this was read**, every same-net via and pad got a thermal relief,
+so a Direct-connect via fed the plane through four spokes. That overstated
+the plane-to-via resistance.
+
 ## Does Altium report whether the via is filled?
 
 Yes - Altium stores quite a lot of "what is in / around the hole"
@@ -268,6 +343,11 @@ ipc4761_via_type, fill_material
 The viewer's Vias tab shows the IPC-4761 fill column for every via;
 conductively-filled rows carry a "·" suffix so it is visually obvious
 which vias' `R_hop` includes the parallel-shunt model.
+
+Altium cannot set the IPC-4761 fill on a blind or buried via, so such a
+via never carries a fill row. Use the
+[Fill override by via type](#fill-override-by-via-type) to model filled
+blind, buried and micro vias.
 
 ### Behaviour by IPC-4761 type
 
@@ -372,6 +452,7 @@ does not trigger an immediate re-solve; press **Re-run Solver** to apply.
 | Via plating: microvia                  | 0.012 mm         | `t` of microvias (one dielectric, drill ≤ 0.15 mm)                   |
 | Fallback via resistance                | 1.0 mΩ           | Per-hop R substituted when geometry is missing                        |
 | Conductive fill resistivity            | 5×10⁻³ Ω·mm      | `ρ_fill` for the parallel rod inside conductively-filled vias        |
+| Fill override by via type              | none             | Per type (through/PTH, blind, buried, micro): force filled or not filled, and that type's own `rho_fill` |
 | Multi-pin coupling resistance          | 100 mΩ           | Star-couples pins within one terminal; not part of the barrel model  |
 | Weight multi-pin coupling by pad area  | off              | When on, each star R scales as `R ∝ 1/A` (supply and GND terminals) |
 

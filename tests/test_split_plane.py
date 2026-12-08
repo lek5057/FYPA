@@ -122,7 +122,9 @@ def test_unsplit_plane_is_unchanged():
             plane_net_name="GND", mech_enabled=True)
         for s in _proj().stackup))
     plane = _plane_shapes(proj)
-    assert set(plane) == {GND, AGND}          # the sheet + AGND's via disc
+    # Only the sheet: a through feature has no pad on a negative plane, so
+    # AGND's via leaves its anti-pad empty (no island of AGND copper).
+    assert set(plane) == {GND}
     assert plane[GND].area > 150
 
 

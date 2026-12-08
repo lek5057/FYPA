@@ -174,7 +174,8 @@ markers) show FYPA's Y.
   no net. They show as unnamed copper, which you can name in editor mode.
 - **Via fill material**: KiCad records that a via is filled, not what with,
   so a filled via is modelled as non-conductive fill unless
-  **Settings > Conductive via fill > Fill mode** says otherwise.
+  **Settings > Conductive via fill > Fill mode**, or the **Fill override
+  by via type** row for its via type, says otherwise.
 - **Per-layer via sizes** (KiCad 9 via stacks) use the front-layer size on
   every layer; **unused through-hole pad copper** removed by KiCad is kept
   (it touches nothing, so it carries no current either way).

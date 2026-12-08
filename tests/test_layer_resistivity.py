@@ -40,6 +40,7 @@ def _restore_module_physics(monkeypatch):
                  "PLATING_MICROVIA_MM", "COUPLING_RESISTANCE_OHM",
                  "FALLBACK_VIA_RESISTANCE_OHM",
                  "CONDUCTIVE_FILL_RESISTIVITY_OHM_MM", "CONDUCTIVE_FILL_MODE",
+                 "FILL_OVERRIDE_BY_KIND", "FILL_RESISTIVITY_BY_KIND_OHM_MM",
                  "AREA_WEIGHTED_PIN_COUPLING"):
         monkeypatch.setattr(_loader, name, getattr(_loader, name))
     yield

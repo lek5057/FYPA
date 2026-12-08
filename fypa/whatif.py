@@ -40,9 +40,47 @@ from fypa.whatif_vias import describe as describe_added_vias
 # What a scenario may change
 # ---------------------------------------------------------------------------
 
-# (SolveSettings attribute, label, unit, kind). ``kind`` is "float", "bool"
-# or "fill_mode". Mesh settings are deliberately absent: a scenario with a
-# different mesh would mix a numerical change into a physical comparison.
+# The board-wide fill resistivity field; the per-type fill resistivities
+# below share its unit.
+_FILL_RHO_FIELD: tuple[str, str, str, str] = (
+    "conductive_fill_resistivity_ohm_mm",
+    "Conductive fill resistivity", "Ω·mm", "float")
+
+# Per via type fill override (SolveSettings.fill_override_by_kind and
+# .fill_resistivity_by_kind_ohm_mm). A scenario holds one key per type,
+# "<map>.<kind>", merged into the base's map by scenario_settings. The
+# override value is "filled", "unfilled", or "mode" (no override: the type
+# follows the fill mode).
+FILL_OVERRIDE_PREFIX = "fill_override_by_kind."
+FILL_RESISTIVITY_PREFIX = "fill_resistivity_by_kind_ohm_mm."
+_FILL_OVERRIDE_TYPES: tuple[tuple[str, str], ...] = (
+    ("through", "through / PTH"),
+    ("blind", "blind"),
+    ("buried", "buried"),
+    ("micro", "micro"),
+)
+FILL_OVERRIDE_LABELS: dict[str, str] = {
+    "mode": "Use fill mode",
+    "filled": "Filled",
+    "unfilled": "Not filled",
+}
+
+
+def _fill_override_fields() -> tuple[tuple[str, str, str, str], ...]:
+    out: list[tuple[str, str, str, str]] = []
+    for kind, name in _FILL_OVERRIDE_TYPES:
+        out.append((FILL_OVERRIDE_PREFIX + kind,
+                    f"Fill override: {name}", "", "fill_override"))
+        out.append((FILL_RESISTIVITY_PREFIX + kind,
+                    f"Fill resistivity: {name}", _FILL_RHO_FIELD[2], "float"))
+    return tuple(out)
+
+
+# (SolveSettings attribute, label, unit, kind). ``kind`` is "float", "bool",
+# "fill_mode" or "fill_override". Mesh settings are deliberately absent: a
+# scenario with a different mesh would mix a numerical change into a
+# physical comparison. Read a field's base value with base_value(): the
+# per-type fill keys are not plain attributes.
 TUNABLE_FIELDS: tuple[tuple[str, str, str, str], ...] = (
     ("temperature_c", "Board temperature", "°C", "float"),
     ("copper_resistivity_20c_microohm_cm",
@@ -54,8 +92,8 @@ TUNABLE_FIELDS: tuple[tuple[str, str, str, str], ...] = (
     ("plating_buried_mm", "Via plating: buried", "mm", "float"),
     ("plating_microvia_mm", "Via plating: microvia", "mm", "float"),
     ("conductive_fill_mode", "Via fill mode", "", "fill_mode"),
-    ("conductive_fill_resistivity_ohm_mm",
-     "Conductive fill resistivity", "Ω·mm", "float"),
+    _FILL_RHO_FIELD,
+    *_fill_override_fields(),
     ("electrothermal", "Coupled electro-thermal solve", "", "bool"),
     ("heat_transfer_w_per_m2k",
      "Board heat transfer coefficient", "W/(m²·K)", "float"),
@@ -231,13 +269,49 @@ def unique_name(existing: list[str], stem: str = "What-if") -> str:
 # Merging a scenario onto the base inputs
 # ---------------------------------------------------------------------------
 
+def base_value(base_settings, key: str):
+    """The base's value of one TUNABLE_FIELDS key.
+
+    A per-type fill key reads its type's entry: the override ("mode" when
+    the type has none), or the type's fill resistivity (the board-wide one
+    when the type has none)."""
+    if key.startswith(FILL_OVERRIDE_PREFIX):
+        kind = key[len(FILL_OVERRIDE_PREFIX):]
+        return dict(getattr(base_settings, "fill_override_by_kind", None)
+                    or {}).get(kind, "mode")
+    if key.startswith(FILL_RESISTIVITY_PREFIX):
+        kind = key[len(FILL_RESISTIVITY_PREFIX):]
+        rhos = dict(getattr(base_settings, "fill_resistivity_by_kind_ohm_mm",
+                            None) or {})
+        if kind in rhos:
+            return rhos[kind]
+        return getattr(base_settings, "conductive_fill_resistivity_ohm_mm",
+                       None)
+    return getattr(base_settings, key, None)
+
+
 def scenario_settings(base_settings, scenario: WhatIfScenario):
     """The base ``SolveSettings`` with the scenario's overrides applied.
 
-    Per-layer resistivities merge onto the base's own per-layer map."""
+    Per-layer resistivities merge onto the base's own per-layer map, and the
+    per-type fill keys onto the base's per-type fill maps."""
     kwargs: dict[str, Any] = {}
+    fill_over = dict(getattr(base_settings, "fill_override_by_kind", None)
+                     or {})
+    fill_rho = dict(getattr(base_settings, "fill_resistivity_by_kind_ohm_mm",
+                            None) or {})
     for key, value in scenario.settings_overrides.items():
         if key not in TUNABLE_KEYS:
+            continue
+        if key.startswith(FILL_OVERRIDE_PREFIX):
+            kind = key[len(FILL_OVERRIDE_PREFIX):]
+            if value in ("filled", "unfilled"):
+                fill_over[kind] = str(value)
+            else:
+                fill_over.pop(kind, None)
+            continue
+        if key.startswith(FILL_RESISTIVITY_PREFIX):
+            fill_rho[key[len(FILL_RESISTIVITY_PREFIX):]] = float(value)
             continue
         current = getattr(base_settings, key)
         if isinstance(current, bool):
@@ -251,6 +325,9 @@ def scenario_settings(base_settings, scenario: WhatIfScenario):
     layer_rho.update({int(k): float(v)
                       for k, v in scenario.layer_resistivity.items()})
     kwargs["layer_copper_resistivity_20c_microohm_cm"] = layer_rho
+    if hasattr(base_settings, "fill_override_by_kind"):
+        kwargs["fill_override_by_kind"] = fill_over
+        kwargs["fill_resistivity_by_kind_ohm_mm"] = fill_rho
     return dataclasses.replace(base_settings, **kwargs)
 
 
@@ -307,6 +384,8 @@ def _fmt_value(kind: str, v) -> str:
         return "on" if v else "off"
     if kind == "fill_mode":
         return FILL_MODE_LABELS.get(str(v), str(v))
+    if kind == "fill_override":
+        return FILL_OVERRIDE_LABELS.get(str(v), str(v))
     return _fmt_num(v)
 
 
@@ -318,7 +397,7 @@ def describe_changes(scenario: WhatIfScenario, base_settings,
         if key not in scenario.settings_overrides:
             continue
         new = scenario.settings_overrides[key]
-        old = getattr(base_settings, key, None) if base_settings else None
+        old = base_value(base_settings, key) if base_settings else None
         u = f" {unit}" if unit else ""
         lines.append(f"{label}: {_fmt_value(kind, old)} → "
                      f"{_fmt_value(kind, new)}{u}")
