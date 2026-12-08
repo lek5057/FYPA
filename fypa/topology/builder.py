@@ -47,6 +47,11 @@ def build_topology_model(
     gauge in each load block with a minimum, see :mod:`fypa.topology.gauges`)
     and ``port_voltages`` (room for, and drawing of, each port's voltage).
     """
+    if metadata is not None:
+        from fypa.topology.metadata.stages import fold_external_stages
+
+        # An external-FET stage is drawn as its regulator block.
+        metadata = fold_external_stages(metadata)
     if layout == "rows":
         from fypa.topology.rows import build_rows_model
 

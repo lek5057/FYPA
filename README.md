@@ -100,7 +100,8 @@ J1 (input connector):          U5 (3V3 load):
                                  PDN_MIN_V = 3.2
 ```
 
-Roles are `SOURCE`, `SINK`, `SERIES`, `PATH` and `REGULATOR`. The
+Roles are `SOURCE`, `SINK`, `SERIES`, `PATH`, `POWERSTAGE` (DrMOS) and
+`REGULATOR`. The
 [parameter reference](docs/parameter-reference.md) lists every parameter,
 and the bundled Altium script can add them for you.
 

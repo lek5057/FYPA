@@ -23,6 +23,22 @@ class TerminalDict(TypedDict, total=False):
     pins: list[TerminalPinDict]
 
 
+class StagePhaseDict(TypedDict):
+    sw_net: str
+    parts: list[str]
+
+
+class ExternalStageDict(TypedDict, total=False):
+    """A regulator's external-FET stage (see ``RegulatorSpec.stage_parts``):
+    folded into the regulator block by
+    :func:`fypa.topology.metadata.stages.fold_external_stages`."""
+
+    parts: list[str]
+    phases: list[StagePhaseDict]
+    sw_nets: list[str]
+    in_terminal: TerminalDict | None
+
+
 class DirectiveDict(TypedDict, total=False):
     role: str
     designator: str
@@ -31,6 +47,8 @@ class DirectiveDict(TypedDict, total=False):
     channel_index: int
     gain: float
     terminals: dict[str, TerminalDict]
+    phase_count: int
+    external_stage: ExternalStageDict
 
 
 class JumpRowDict(TypedDict, total=False):

@@ -22,6 +22,7 @@ def directive_tooltip_lines(directive: DirectiveDict) -> list[str]:
     if role == "REGULATOR":
         if directive.get("gain") is not None:
             lines.append(f"gain {fmt_compact(float(directive['gain']))}")
+        lines.extend(stage_tooltip_lines(directive))
     lines.extend(limit_lines(directive))
     terms = directive.get("terminals") or {}
     port_defs = ROLE_PORTS.get(role, [("P", "left", 0), ("N", "right", 1)])
@@ -33,6 +34,20 @@ def directive_tooltip_lines(directive: DirectiveDict) -> list[str]:
         if vs:
             lines.append(reformat_legacy_value_str(vs))
     return lines
+
+
+def stage_tooltip_lines(directive: DirectiveDict) -> list[str]:
+    """An external-FET stage folded into its regulator block: its parts,
+    per phase when there are several (``3 phases: Q1/L1, Q2/L2, Q3/L3``)."""
+    stage = directive.get("external_stage")
+    if not stage:
+        return []
+    phases = [p for p in stage.get("phases") or [] if p.get("parts")]
+    if len(phases) > 1:
+        groups = ", ".join("/".join(p["parts"]) for p in phases)
+        return [f"{len(phases)} phases: {groups}"]
+    parts = stage.get("parts") or []
+    return [f"stage: {', '.join(parts)}"] if parts else []
 
 
 def component_tooltip(

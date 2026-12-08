@@ -3236,6 +3236,10 @@ def build_solve_metadata(
                 common["smps_topology"] = d.smps_topology
             if getattr(d, "freewheel_duty", None):
                 common["freewheel_duty"] = d.freewheel_duty
+            if len(getattr(d, "sw_phase_nets", ()) or ()) > 1:
+                # Multiphase buck: the element's own current is one phase's;
+                # the output carries phase_count times that.
+                common["phase_count"] = len(d.sw_phase_nets)
             if getattr(d, "switch_path_legs", None):
                 common["switch_path_legs"] = [
                     {
@@ -3255,6 +3259,26 @@ def build_solve_metadata(
             _export_remote_sense(common, d.out_sense_p, d.out_sense_n, nets)
             _export_limits(common, d, (
                 "v_min", "v_max", "dropout", "vin_min", "vin_max"))
+            if getattr(d, "stage_parts", ()):
+                # External-FET stage, for display (the topology map draws
+                # the stage as this regulator): its parts, its switch nodes
+                # and, as in_terminal, the input-rail pads of its high side
+                # - IN_P itself sits on the master switch node after binding.
+                sw_nets = [name for name, _parts in d.stage_phases]
+                if d.sw2_net:
+                    sw_nets.append(d.sw2_net)
+                common["external_stage"] = {
+                    "parts": list(d.stage_parts),
+                    "phases": [
+                        {"sw_net": name, "parts": list(parts)}
+                        for name, parts in d.stage_phases
+                    ],
+                    "sw_nets": sw_nets,
+                    "in_terminal": (
+                        _terminal_summary(d.vin_sense_p, nets)
+                        if d.vin_sense_p is not None
+                        and not d.vin_sense_p.is_empty else None),
+                }
         directives.append(common)
 
     active_nets = sorted({_net_name(i) for i in _collect_active_nets(

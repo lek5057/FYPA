@@ -72,6 +72,19 @@ def _terminal_net_indices(
     return frozenset(out)
 
 
+def _port_net_indices(
+    term: TerminalSpec,
+    proj: ExtractedProject,
+    net_remap: dict[int, int] | None,
+) -> frozenset[int]:
+    """Net indices of a regulator terminal. A deferred terminal (an external
+    stage's controller with no pin on IN_P / OUT_P) has no pads yet, only
+    the net its annotation named."""
+    if term.is_empty:
+        return _net_index_set(proj, term.requested_net, net_remap)
+    return _terminal_net_indices(term, net_remap)
+
+
 def _spec_pad_net_indices(
     spec: PathSpec | ResistorSpec,
     net_remap: dict[int, int] | None,
@@ -81,6 +94,25 @@ def _spec_pad_net_indices(
         spec.n,
         net_remap,
     )
+
+
+def _sw1_names(reg: RegulatorSpec) -> tuple[str, ...]:
+    """Every phase's SW1 switch-node name, master first (one for a
+    single-phase stage, none when SW1_NET is unset)."""
+    if reg.sw_phase_nets:
+        return reg.sw_phase_nets
+    return (reg.sw1_net,) if reg.sw1_net else ()
+
+
+def _split_at_out_p(
+    spec: PathSpec,
+    out_p_nets: frozenset[int],
+    net_remap: dict[int, int] | None,
+) -> tuple[TerminalSpec, TerminalSpec]:
+    """``(switch-node side, OUT_P side)`` terminals of a cut part."""
+    if _terminal_net_indices(spec.p, net_remap) & out_p_nets:
+        return spec.n, spec.p
+    return spec.p, spec.n
 
 
 # ---------------------------------------------------------------------------
@@ -103,8 +135,8 @@ def _regulator_stage_nets(
     gnd_names = frozenset({"GND", "AGND", "DGND", "PGND", "VSS", "AVSS"})
     nets: set[int] = set()
     for term in (reg.out_p, reg.out_n, reg.in_p, reg.in_n):
-        nets |= _terminal_net_indices(term, net_remap)
-    for sw_name in (reg.sw1_net, reg.sw2_net):
+        nets |= _port_net_indices(term, proj, net_remap)
+    for sw_name in (*_sw1_names(reg), reg.sw2_net):
         nets |= _net_index_set(proj, sw_name, net_remap)
     # Filter ground nets by name.
     filtered: set[int] = set()
@@ -125,7 +157,7 @@ def _regulator_sw_nets(
 ) -> frozenset[int]:
     """Net indices of a regulator's declared switch nodes."""
     nets: set[int] = set()
-    for sw_name in (reg.sw1_net, reg.sw2_net):
+    for sw_name in (*_sw1_names(reg), reg.sw2_net):
         nets |= _net_index_set(proj, sw_name, net_remap)
     return frozenset(nets)
 
@@ -139,7 +171,7 @@ def _find_host_regulator(
 ) -> RegulatorSpec | None:
     """Find the unique REGULATOR host for a PATH element."""
     pad_nets = _spec_pad_net_indices(path, net_remap)
-    diag = f"PATH on {path.designator}"
+    diag = path.label
 
     if path.smps_host:
         host_u = path.smps_host.strip().upper()
@@ -244,11 +276,12 @@ def _classify_path(
         | _terminal_net_indices(path.n, net_remap)
     )
 
-    in_p_nets = _terminal_net_indices(reg.in_p, net_remap)
+    in_p_nets = _port_net_indices(reg.in_p, proj, net_remap)
     in_n_nets = _terminal_net_indices(reg.in_n, net_remap)
-    out_p_nets = _terminal_net_indices(reg.out_p, net_remap)
+    out_p_nets = _port_net_indices(reg.out_p, proj, net_remap)
     out_n_nets = _terminal_net_indices(reg.out_n, net_remap)
-    sw1_nets = _net_index_set(proj, reg.sw1_net, net_remap)
+    sw1_nets = frozenset().union(
+        *(_net_index_set(proj, name, net_remap) for name in _sw1_names(reg)))
     sw2_nets = _net_index_set(proj, reg.sw2_net, net_remap)
     gnd_nets = in_n_nets | out_n_nets
     sw_nets = sw1_nets | sw2_nets
@@ -325,12 +358,129 @@ def _compute_ls_coeffs(
     return (max(0.0, 1.0 - gain), 0.0)
 
 
+def _assign_phase_cuts(
+    cuts: list[PathSpec],
+    phase_nets: list[frozenset[int]],
+    host: RegulatorSpec,
+    net_remap: dict[int, int] | None,
+    result: AnnotationResult,
+) -> list[PathSpec] | None:
+    """One cut part per phase, master first; ``None`` (after reporting why)
+    when the stage cannot be built.
+
+    A single-phase stage keeps its first cut and reports any extra one. A
+    multiphase stage needs exactly one cut - its inductor - on each listed
+    switch node; a phase left without one would leave that phase's FETs
+    driving nothing, so the whole stage is refused rather than solved."""
+    if len(phase_nets) <= 1:
+        for extra in cuts[1:]:
+            _append_error_once(
+                result,
+                f"{extra.label}: host {host.designator} already has "
+                f"{cuts[0].designator} between a switch node and OUT_P - only "
+                f"one output-side part per stage is supported (list one "
+                f"switch node per phase in PDN_SW1_NET for a multiphase buck)",
+            )
+        return [cuts[0]]
+
+    names = _sw1_names(host)
+    assigned: list[PathSpec | None] = [None] * len(phase_nets)
+    ok = True
+    for cut in cuts:
+        pad_nets = _spec_pad_net_indices(cut, net_remap)
+        hits = [k for k, nets in enumerate(phase_nets) if pad_nets & nets]
+        if len(hits) != 1:
+            where = "none" if not hits else ", ".join(names[k] for k in hits)
+            _append_error_once(
+                result,
+                f"{cut.label}: joins OUT_P of host {host.designator} but its "
+                f"switch-node pads are on {where} of the phases listed in "
+                f"PDN_SW1_NET ({', '.join(names)}) - expected exactly one",
+            )
+            ok = False
+            continue
+        k = hits[0]
+        prior = assigned[k]
+        if prior is not None:
+            _append_error_once(
+                result,
+                f"{cut.label}: phase {names[k]} of host {host.designator} "
+                f"already has {prior.designator} to OUT_P - one "
+                f"inductor per phase is supported",
+            )
+            ok = False
+            continue
+        assigned[k] = cut
+    for k, cut in enumerate(assigned):
+        if cut is None:
+            _append_error_once(
+                result,
+                f"REGULATOR on {host.designator}: phase {names[k]} has no "
+                f"inductor - annotate the part from {names[k]} to OUT_P with "
+                f"PDN_ROLE=PATH",
+            )
+            ok = False
+    return [c for c in assigned if c is not None] if ok else None
+
+
+def _stage_display(
+    host: RegulatorSpec,
+    grouped: list[tuple[PathSpec, str]],
+    proj: ExtractedProject,
+    net_remap: dict[int, int] | None,
+) -> dict:
+    """``stage_parts`` / ``stage_phases`` for a bound stage: its parts, and
+    per switch node (master first) the parts with a pad on it. Display only
+    - the topology map draws the stage as the regulator block."""
+    parts = tuple(dict.fromkeys(p.designator for p, _role in grouped))
+    phases = []
+    for name in _sw1_names(host):
+        nets = _net_index_set(proj, name, net_remap)
+        on = tuple(dict.fromkeys(
+            p.designator for p, _role in grouped
+            if _spec_pad_net_indices(p, net_remap) & nets))
+        phases.append((name, on))
+    return {"stage_parts": parts, "stage_phases": tuple(phases)}
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
 
 def finalize_smps_stages(
+    result: AnnotationResult,
+    proj: ExtractedProject,
+    net_remap: dict[int, int] | None = None,
+) -> None:
+    """Bind external-FET stages to their controllers (see
+    :func:`_bind_external_stages`), then refuse any controller still left
+    with a deferred IN_P / OUT_P: one with no pin on that net whose stage
+    did not bind, so the regulator would have nowhere to connect."""
+    _bind_external_stages(result, proj, net_remap)
+    kept: list = []
+    for d in result.directives:
+        if isinstance(d, RegulatorSpec) and (d.in_p.is_empty
+                                             or d.out_p.is_empty):
+            missing = " / ".join(
+                f"PDN_{port}_P_NET={term.requested_net!r}"
+                for port, term in (("IN", d.in_p), ("OUT", d.out_p))
+                if term.is_empty
+            )
+            _append_error_once(
+                result,
+                f"REGULATOR on {d.designator}: has no pin on {missing} and "
+                f"no external switch stage was bound to it - annotate the "
+                f"DrMOS (PDN_ROLE=POWERSTAGE) or FETs and the inductor "
+                f"(PDN_ROLE=PATH) on its PDN_SW1_NET, or name a net the "
+                f"controller has a pin on",
+            )
+            continue
+        kept.append(d)
+    result.directives = kept
+
+
+def _bind_external_stages(
     result: AnnotationResult,
     proj: ExtractedProject,
     net_remap: dict[int, int] | None = None,
@@ -360,9 +510,13 @@ def finalize_smps_stages(
         for p in paths:
             _append_error_once(
                 result,
-                f"PATH on {p.designator}: could not bind to a REGULATOR host "
+                f"{p.label}: could not bind to a REGULATOR host "
                 f"- no REGULATOR directives found",
             )
+        # Unbound PATH parts never reach the solver: it has no element for
+        # them (every other failure below drops them in the rebuild too).
+        result.directives = [d for d in result.directives
+                             if not isinstance(d, PathSpec)]
         return
 
     # Group paths by host regulator.
@@ -378,7 +532,7 @@ def finalize_smps_stages(
         if topo is None and not (host.sw1_net or host.sw2_net):
             _append_error_once(
                 result,
-                f"PATH on {p.designator}: host {host.designator} has no "
+                f"{p.label}: host {host.designator} has no "
                 f"PDN_SMPS_TOPOLOGY and no SW nets - cannot bind",
             )
             continue
@@ -388,7 +542,7 @@ def finalize_smps_stages(
             # missing and no indication of why the phase net floats.
             _append_error_once(
                 result,
-                f"PATH on {p.designator}: host {host.designator} uses INVERTER "
+                f"{p.label}: host {host.designator} uses INVERTER "
                 f"topology - external-FET binding is not supported for "
                 f"INVERTER, so this part cannot be modelled; remove the PATH "
                 f"annotation or model the stage as BUCK / BOOST / BUCKBOOST",
@@ -397,11 +551,35 @@ def finalize_smps_stages(
         if topo and topo not in _BINDABLE_TOPOLOGIES:
             _append_error_once(
                 result,
-                f"PATH on {p.designator}: host {host.designator} has "
+                f"{p.label}: host {host.designator} has "
                 f"unsupported SMPS_TOPOLOGY={topo!r}",
             )
             continue
+        if p.stage_leg and topo != "BUCK":
+            # A DrMOS's VIN pin is the input of a step-down phase; on a boost
+            # or buck-boost it would sit on the output side, which nothing
+            # here models or tests yet.
+            _append_error_once(
+                result,
+                f"{p.label}: host {host.designator} has "
+                f"PDN_SMPS_TOPOLOGY={topo!r} - POWERSTAGE parts are only "
+                f"supported on a BUCK host; annotate the FETs as separate "
+                f"PATH parts instead",
+            )
+            continue
         role = _classify_path(p, host, proj, net_remap)
+        if p.stage_leg == "LS" and role not in ("ls_in", "ls_out"):
+            # Otherwise the LS leg falls through to "bridge": a resistor
+            # from the switch node to a net the host does not call ground,
+            # which shorts the phase instead of switching it.
+            _append_error_once(
+                result,
+                f"{p.label}: PDN_PGND_NET is not the ground (PDN_IN_N_NET / "
+                f"PDN_OUT_N_NET) of host {host.designator}, or PDN_SW_NET is "
+                f"not one of its switch nodes - the low-side leg cannot be "
+                f"modelled",
+            )
+            continue
         host_key = f"{host.designator}#{host.channel_index}"
         host_map[host_key] = host
         path_groups[host_key].append((p, role))
@@ -416,7 +594,7 @@ def finalize_smps_stages(
             if role == "unknown":
                 _append_error_once(
                     result,
-                    f"PATH on {path.designator}: could not classify pad nets "
+                    f"{path.label}: could not classify pad nets "
                     f"against host {host.designator}'s stage nets "
                     f"(IN/OUT/SW) - check net names or set PDN_P_NET / "
                     f"PDN_N_NET explicitly",
@@ -450,31 +628,22 @@ def finalize_smps_stages(
             _terminal_net_indices(host.in_n, net_remap)
             | _terminal_net_indices(host.out_n, net_remap)
         )
-        in_p_nets = _terminal_net_indices(host.in_p, net_remap)
-        out_p_nets = _terminal_net_indices(host.out_p, net_remap)
+        in_p_nets = _port_net_indices(host.in_p, proj, net_remap)
+        out_p_nets = _port_net_indices(host.out_p, proj, net_remap)
 
         bridges: list[ResistorSpec] = []
         ls_legs: list[SwitchPathLeg] = []
-        cut_path: PathSpec | None = None
-        hs_in_spec: PathSpec | None = None
+        cuts: list[PathSpec] = []
+        hs_in_candidates: list[PathSpec] = []
 
         for path, role in grouped:
             if role == "cut":
-                if cut_path is not None:
-                    _append_error_once(
-                        result,
-                        f"PATH on {path.designator}: host {host.designator} "
-                        f"already has {cut_path.designator} between a switch "
-                        f"node and OUT_P - only one output-side part per "
-                        f"stage is supported",
-                    )
-                    continue
-                cut_path = path
+                cuts.append(path)
             elif role in ("ls_in", "ls_out"):
                 coeff = ls_in_coeff if role == "ls_in" else ls_out_coeff
                 if coeff <= 0.0:
                     result.warnings.append(
-                        f"PATH on {path.designator}: {role} leg coefficient is "
+                        f"{path.label}: {role} leg coefficient is "
                         f"zero for {topo} at gain {host.gain:.3f}, so the part "
                         f"carries no averaged current and is left out of the "
                         f"model entirely - its copper is not solved and any "
@@ -508,13 +677,10 @@ def finalize_smps_stages(
                         channel_index=path.channel_index,
                     )
                 )
-                if hs_in_spec is None and (
-                    _terminal_net_indices(path.p, net_remap) & in_p_nets
-                    or _terminal_net_indices(path.n, net_remap) & in_p_nets
-                ):
-                    hs_in_spec = path
+                if _spec_pad_net_indices(path, net_remap) & in_p_nets:
+                    hs_in_candidates.append(path)
 
-        if cut_path is None:
+        if not cuts:
             _append_error_once(
                 result,
                 f"REGULATOR on {host.designator}: no PATH part joins a switch "
@@ -524,13 +690,54 @@ def finalize_smps_stages(
             )
             continue
 
+        phase_nets = [_net_index_set(proj, name, net_remap)
+                      for name in _sw1_names(host)]
+        phase_cuts = _assign_phase_cuts(cuts, phase_nets, host, net_remap,
+                                         result)
+        if phase_cuts is None:
+            continue
+        cut_path = phase_cuts[0]
+
+        # Multiphase: every other phase's inductor carries the same current
+        # as the master's (the controller balances the phases), so it is a
+        # "phase" leg of coeff 1.0, from its switch node to OUT_P. Its HS
+        # bridge and LS leg were built above like the master's.
+        for phase_cut in phase_cuts[1:]:
+            sw_term, out_term = _split_at_out_p(phase_cut, out_p_nets,
+                                                net_remap)
+            ls_legs.append(SwitchPathLeg(
+                designator=phase_cut.designator,
+                kind="phase",
+                resistance=phase_cut.resistance,
+                p=sw_term,
+                n=out_term,
+                coeff=1.0,
+            ))
+        if len(phase_nets) > 1:
+            for k, nets in enumerate(phase_nets):
+                if not any((_terminal_net_indices(leg.p, net_remap)
+                            | _terminal_net_indices(leg.n, net_remap)) & nets
+                           for leg in ls_legs if leg.kind == "ls_in"):
+                    result.warnings.append(
+                        f"REGULATOR on {host.designator}: phase "
+                        f"{_sw1_names(host)[k]} has no low-side leg, so its "
+                        f"high-side carries the whole phase current - "
+                        f"annotate its low-side FET or POWERSTAGE"
+                    )
+
+        # Vin sense at the master phase's HS input pad (any HS if none).
+        master_nets = phase_nets[0] if phase_nets else frozenset()
+        hs_in_spec = next(
+            (p for p in hs_in_candidates
+             if _spec_pad_net_indices(p, net_remap) & master_nets),
+            hs_in_candidates[0] if hs_in_candidates else None,
+        )
+
         # The cut element replaces the regulator's own IN_P / OUT_P: OUT_P
         # moves to its output-side pad, IN_P to its switch-node-side pad. The
         # element is then a conductor across that part, carrying i_v.
-        if _terminal_net_indices(cut_path.p, net_remap) & out_p_nets:
-            updated_out_p, updated_in_p = cut_path.p, cut_path.n
-        else:
-            updated_out_p, updated_in_p = cut_path.n, cut_path.p
+        updated_in_p, updated_out_p = _split_at_out_p(cut_path, out_p_nets,
+                                                      net_remap)
 
         # Vin sense: the IN_P-side pad of the high-side input bridge, so the
         # sensed voltage includes that part's drop.
@@ -539,6 +746,15 @@ def finalize_smps_stages(
                 vin_sense_p = hs_in_spec.p
             else:
                 vin_sense_p = hs_in_spec.n
+        elif host.in_p.is_empty:
+            _append_error_once(
+                result,
+                f"REGULATOR on {host.designator}: has no pin on PDN_IN_P_NET="
+                f"{host.in_p.requested_net!r} and no high-side part (VIN to a "
+                f"switch node) is bound to it, so its input cannot be placed "
+                f"- annotate the high-side FET or POWERSTAGE",
+            )
+            continue
         else:
             vin_sense_p = host.in_p
         vin_sense_n = host.in_n
@@ -551,6 +767,7 @@ def finalize_smps_stages(
             vin_sense_p=vin_sense_p,
             vin_sense_n=vin_sense_n,
             cut_resistance=cut_path.resistance,
+            **_stage_display(host, grouped, proj, net_remap),
         )
         replaced_reg_ids.add(id(host))
 

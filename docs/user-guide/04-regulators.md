@@ -402,6 +402,105 @@ supported on an `INVERTER` host** - a `PATH` bound to one is an error
 rather than a silent omission, because the phase net would otherwise solve
 with its only conductive path missing.
 
+### Integrated power stages - DrMOS (`PDN_ROLE=POWERSTAGE`)
+
+A DrMOS (smart power stage) puts one buck phase's high-side FET, low-side
+FET and driver in a single package with three power terminals: VIN, SW
+(phase) and PGND. A `PATH` part has only two, so a DrMOS gets its own role:
+
+| Parameter | Purpose |
+|-----------|---------|
+| `PDN_ROLE` | `POWERSTAGE` |
+| `PDN_HS_R` | High-side RDSon (VIN -> SW) |
+| `PDN_LS_R` | Low-side RDSon (PGND -> SW) |
+| `PDN_VIN_NET` / `PDN_SW_NET` / `PDN_PGND_NET` | The three power terminals - all required |
+| `PDN_VIN_PINS` / `PDN_SW_PINS` / `PDN_PGND_PINS` | Optional pad allowlists per terminal |
+| `PDN_SMPS_HOST` | Optional - only when the host match is ambiguous |
+
+FYPA splits the part into a high-side leg (a resistive bridge VIN -> SW, like
+a discrete HS FET) and a low-side leg (the averaged `(1 - G) * I` current
+leg, like a discrete LS FET). The result is identical to annotating the two
+FETs as separate `PATH` parts. The inductor stays a `PATH` part and is still
+the stage's cut.
+
+- Pads on any other net - VCC, PWM, BOOT, IMON, TMON - belong to neither
+  leg and are ignored. If a PHASE or BOOT-return pad sits on the switch
+  node and should not carry current, list the real SW pads in
+  `PDN_SW_PINS`.
+- `PDN_PGND_NET` must be the controller's ground (`PDN_IN_N_NET` /
+  `PDN_OUT_N_NET`). Otherwise the low-side leg is refused with an error
+  rather than turned into a resistor that shorts the switch node.
+- POWERSTAGE is supported on `PDN_SMPS_TOPOLOGY=BUCK` hosts only.
+- Both legs or neither: a missing value or net drops the whole part with
+  an error.
+
+```text
+U1 (controller):
+  PDN_ROLE = REGULATOR    PDN_REGULATOR_TYPE = SMPS    PDN_SMPS_TOPOLOGY = BUCK
+  PDN_V    = 1.2          PDN_REGULATOR_EFFICIENCY = 0.9
+  PDN_IN_P_NET  = +12V    PDN_IN_N_NET  = GND
+  PDN_OUT_P_NET = VCORE   PDN_OUT_N_NET = GND
+  PDN_SW1_NET   = SW_A
+
+Q1 (DrMOS):
+  PDN_ROLE    = POWERSTAGE
+  PDN_HS_R    = 1.2m      PDN_LS_R    = 0.6m
+  PDN_VIN_NET = +12V      PDN_SW_NET  = SW_A     PDN_PGND_NET = GND
+
+L1:
+  PDN_ROLE = PATH         PDN_R = 0.25m           (SW_A -> VCORE)
+```
+
+### PWM controllers with no pin on VIN or VOUT
+
+A DrMOS controller only sends PWM signals. Often it has no pin on the
+switch node, runs from its own 3.3 V / 5 V VCC rail rather than the input
+rail, and senses VOUT on a separate sense net. Annotate it as usual
+anyway, with `PDN_IN_P_NET` and `PDN_OUT_P_NET` naming the **power** rails
+(+12V, VCORE):
+
+- `PDN_SW1_NET` only names the switch nodes. The controller needs no pin
+  on them; the DrMOS pins are what sit there.
+- Once `PDN_SW1_NET` (or `PDN_SW2_NET`) is set, the controller may also
+  have no pin on the `IN_P` and `OUT_P` nets. FYPA then takes those points
+  from the stage: the input at the master phase's high-side, the output at
+  its inductor. The same pads are used when the controller does have pins
+  there, so the solve is identical either way. FYPA logs an info line
+  for each point it took from the stage.
+- `PDN_IN_N_NET` / `PDN_OUT_N_NET` (ground) still need a controller pin.
+- If no stage binds to the controller, or no high-side part (a DrMOS or
+  high-side FET) is found for the input, the regulator is refused with an
+  error, because it would have nothing to connect to.
+- A controller without `PDN_SW1_NET` / `PDN_SW2_NET` is an ordinary
+  regulator, and its pins on every net are still required.
+
+### Multiphase buck
+
+List one switch node per phase in the controller's `PDN_SW1_NET`, master
+phase first. Then annotate each phase's power stage (DrMOS or discrete FETs)
+and its inductor:
+
+```text
+U1:      PDN_SMPS_TOPOLOGY = BUCK    PDN_SW1_NET = SW_A,SW_B,SW_C   (rest as above)
+Q1..Q3:  PDN_ROLE = POWERSTAGE       PDN_SW_NET  = SW_A / SW_B / SW_C
+L1..L3:  PDN_ROLE = PATH             PDN_R = <DCR>   (SW_x -> VCORE)
+```
+
+- Each listed phase needs exactly one inductor from its switch node to
+  `OUT_P`. A missing or duplicated one is an error.
+- The master phase's inductor carries the regulator element. Every other
+  phase's inductor carries the **same current** as the master's, which is
+  how the controller's current balancing is modelled. The phases share the
+  load equally whatever the copper between them, so the input draws
+  `G * I_out` in total.
+- A phase with no low-side leg gives a warning: its high side would carry
+  the whole phase current.
+- Multiphase is supported on `BUCK` hosts only.
+- The regulator's own current - the solver's element current, and the
+  conversion loss the thermal model heats the board with - covers the
+  master phase's inductor only. The rail and load figures in the report
+  come from the sinks and are unaffected.
+
 ## 4.8 Troubleshooting
 
 | Message or symptom                                                 | Likely cause                                                                | Fix                                                                          |
@@ -412,6 +511,13 @@ with its only conductive path missing.
 | Output voltage in the solve is not `PDN_V`                          | A SINK on the output rail has its `PDN_P_NET` mis-spelled, so the rail has no closed loop and the solver falls back to a degenerate result. | Check spelling against the PCB netlist (see [1.5](01-sources-and-sinks.md#15-pre-import-checks)). |
 | `PATH stage with SW1/SW2 needs exactly one inductor`                | No unique SW1↔SW2 inductor PATH, or SW2 aliased so L looked like HS_OUT.   | Annotate L as `PATH` with pads on SW1 and SW2; fix stage nets.               |
 | `PATH … matches multiple regulators; set PDN_SMPS_HOST`           | Pad nets hit more than one stage.                                           | Set `PDN_SMPS_HOST` to the controller designator.                            |
+| `POWERSTAGE on Q1 (LS): PDN_PGND_NET is not the ground ...`          | The DrMOS's PGND net is not the controller's `IN_N` / `OUT_N` net, or its SW net is not a listed switch node. | Point `PDN_PGND_NET` at the controller's ground net; check `PDN_SW_NET` against `PDN_SW1_NET`. |
+| `POWERSTAGE ... only supported on a BUCK host`                       | The DrMOS is bound to a BOOST / BUCKBOOST controller.                       | Annotate the FETs as separate `PATH` parts instead.                          |
+| `REGULATOR on U1: phase SW_B has no inductor`                      | A switch node listed in `PDN_SW1_NET` has no `PATH` part to `OUT_P`.         | Annotate that phase's inductor as `PATH`, or remove the net from the list.   |
+| `... phase SW_B of host U1 already has L2 to OUT_P`                  | Two output-side parts on one phase.                                          | One inductor per phase; check the inductors' pad nets.                       |
+| `REGULATOR on U1: has no pin on PDN_IN_P_NET='+12V' ... no external switch stage was bound` | The controller has no pin on that net, and no DrMOS / FET / inductor bound to its `PDN_SW1_NET`. | Annotate the stage parts on the switch node, or fix `PDN_SW1_NET`. |
+| `REGULATOR on U1: has no pin on PDN_IN_P_NET ... and no high-side part` | The stage bound, but nothing connects the input rail to the switch node. | Annotate the DrMOS as `POWERSTAGE` (or the high-side FET as `PATH`). |
+| `component U1 has no pad on net 'VIN'` on a PWM controller | `PDN_SW1_NET` is not set, so the controller is treated as an ordinary regulator. | Set `PDN_SW1_NET` (and `PDN_SMPS_TOPOLOGY`) to the switch node(s). |
 
 ## Next steps
 

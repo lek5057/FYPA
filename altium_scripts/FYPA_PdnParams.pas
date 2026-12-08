@@ -8,7 +8,8 @@
        the same multi-part component is also fine).
     3. Run FYPA_PdnParams.  The dialog shows:
          - Channel    part-wide PDN_* or an indexed channel PDN<n>_*
-         - Role       SOURCE / SINK / SERIES / REGULATOR / PATH, or
+         - Role       SOURCE / SINK / SERIES / REGULATOR / PATH /
+                      POWERSTAGE (DrMOS), or
                       "(none)" to strip that channel's parameters
          - Terminals  single-net (PDN_NET) or two-terminal (P / N), for
                       SOURCE and SINK only
@@ -288,6 +289,7 @@ Begin
     Else If I = 2 Then Result := 'SERIES'
     Else If I = 3 Then Result := 'REGULATOR'
     Else If I = 4 Then Result := 'PATH'
+    Else If I = 5 Then Result := 'POWERSTAGE'
     Else Result := 'NONE';
 End;
 
@@ -296,7 +298,7 @@ Var
     I : Integer;
 Begin
     Result := -1;
-    For I := 0 To 4 Do
+    For I := 0 To 5 Do
         If RoleAt(I) = UpperCase(Trim(Role)) Then Result := I;
 End;
 
@@ -712,6 +714,11 @@ Begin
     Else If Role = 'PATH' Then
         Result := 'Switch path of an external-FET SMPS.  PDN_R is required; SMPS_HOST ' +
                   'names the controller (e.g. U3).'
+    Else If Role = 'POWERSTAGE' Then
+        Result := 'Integrated buck power stage (DrMOS): HS and LS FET in one part.  ' +
+                  'HS_R, LS_R and the VIN / SW / PGND terminals are required; PGND must ' +
+                  'be the controller''s ground.  Driver pads (VCC, PWM, BOOT) are ignored.  ' +
+                  'The inductor stays a PATH part.  BUCK controllers only.'
     Else
         Result := 'Apply removes every parameter of this channel from the part.';
 End;
@@ -816,6 +823,20 @@ Begin
         AddField('SMPS_HOST', 'SMPS host',  'DES',   False, 'controller, e.g. U3', '');
         AddTerminalsTwoNet(0);
     End
+    Else If Role = 'POWERSTAGE' Then
+    Begin
+        AddHeader('Value');
+        AddField('HS_R',      'High-side R', 'VALUE', True,  'e.g. 1m2 (HS Rds_on)', '');
+        AddField('LS_R',      'Low-side R',  'VALUE', True,  'e.g. 0m6 (LS Rds_on)', '');
+        AddField('SMPS_HOST', 'SMPS host',   'DES',   False, 'controller, e.g. U3', '');
+        AddHeader('Terminals');
+        AddField('VIN_NET',   'VIN net',   'NET',  False, 'stage input (HS drain)', '');
+        AddField('SW_NET',    'SW net',    'NET',  False, 'switch node / phase', '');
+        AddField('PGND_NET',  'PGND net',  'NET',  False, 'controller ground', '');
+        AddField('VIN_PINS',  'VIN pins',  'PINS', False, 'overrides VIN net', '');
+        AddField('SW_PINS',   'SW pins',   'PINS', False, 'overrides SW net', '');
+        AddField('PGND_PINS', 'PGND pins', 'PINS', False, 'overrides PGND net', '');
+    End
     Else If Role = 'REGULATOR' Then
     Begin
         AddHeader('Output');
@@ -843,7 +864,7 @@ Begin
         AddHeader('SMPS (optional)');
         AddField('SMPS_TOPOLOGY', 'Topology', 'ENUM', False, 'SMPS only',
                  ',BUCK,BOOST,BUCKBOOST,INVERTER');
-        AddField('SW1_NET', 'Switch node 1', 'NET', False, 'SW net', '');
+        AddField('SW1_NET', 'Switch node 1', 'NET', False, 'multiphase: SW_A,SW_B', '');
         AddField('SW2_NET', 'Switch node 2', 'NET', False, 'buck-boost 2nd SW', '');
     End;
 
@@ -985,8 +1006,9 @@ Begin
                 If Not ParseSI(Val) Then
                     Errs.Add(Key + ' = "' + Val + '" cannot be parsed by FYPA ' +
                              '(use forms like 100mA, 3V3, 0R01, 1.5E-9).')
-                Else If (Key = 'R') And (gSIValue <= 0) Then
-                    Errs.Add('PDN_R must be positive.')
+                Else If ((Key = 'R') Or (Key = 'HS_R') Or (Key = 'LS_R')) And
+                        (gSIValue <= 0) Then
+                    Errs.Add('PDN_' + Key + ' must be positive.')
                 Else If (Key = 'REGULATOR_EFFICIENCY') And
                         ((gSIValue <= 0) Or (gSIValue > 1)) Then
                     Errs.Add('REGULATOR_EFFICIENCY must be in (0, 1], e.g. 0.9.')
@@ -1000,9 +1022,24 @@ Begin
             End
             Else If (Kind = 'NET') And gNetsKnown And (DesSide = '') Then
             Begin
-                If gNets.IndexOf(Val) < 0 Then
-                    Warns.Add(Key + ': net "' + Val + '" is not on any pin of ' +
-                              gDesignator + '.');
+                { SW1_NET may list one switch node per phase }
+                If Key = 'SW1_NET' Then SplitPins(Val, Pins)
+                Else
+                Begin
+                    Pins.Clear;
+                    Pins.Add(Val);
+                End;
+                { A controller need not touch its switch nodes (a DrMOS does),
+                  nor, once it names one, its IN + / OUT + nets: FYPA then
+                  takes those points from the external stage. }
+                If (Key = 'SW1_NET') Or (Key = 'SW2_NET') Then Pins.Clear
+                Else If ((Key = 'IN_P_NET') Or (Key = 'OUT_P_NET')) And
+                        ((FieldVal('SW1_NET') <> '') Or (FieldVal('SW2_NET') <> '')) Then
+                    Pins.Clear;
+                For J := 0 To Pins.Count - 1 Do
+                    If gNets.IndexOf(Pins[J]) < 0 Then
+                        Warns.Add(Key + ': net "' + Pins[J] + '" is not on any pin of ' +
+                                  gDesignator + '.');
             End
             Else If (Kind = 'PINS') And (DesSide = '') Then
             Begin
@@ -1020,7 +1057,8 @@ Begin
     For I := 0 To gFieldKeys.Count - 1 Do
     Begin
         Key := gFieldKeys[I];
-        If ((Key = 'V') Or (Key = 'I') Or (Key = 'R')) And (FieldVal(Key) = '') Then
+        If ((Key = 'V') Or (Key = 'I') Or (Key = 'R') Or (Key = 'HS_R') Or
+            (Key = 'LS_R')) And (FieldVal(Key) = '') Then
             Errs.Add('PDN_' + Key + ' is required for ' + Role + '.');
     End;
 
@@ -1070,6 +1108,15 @@ Begin
             Errs.Add('Give both P and N sides (net or pins), or leave both blank.');
         CheckNetPair('P_NET', 'N_NET', Errs);
     End
+    Else If Role = 'POWERSTAGE' Then
+    Begin
+        If Not SideSet('VIN')  Then Errs.Add('VIN needs a net or pins.');
+        If Not SideSet('SW')   Then Errs.Add('SW needs a net or pins.');
+        If Not SideSet('PGND') Then Errs.Add('PGND needs a net or pins.');
+        CheckNetPair('VIN_NET', 'SW_NET',   Errs);
+        CheckNetPair('SW_NET',  'PGND_NET', Errs);
+        CheckNetPair('VIN_NET', 'PGND_NET', Errs);
+    End
     Else If Role = 'REGULATOR' Then
     Begin
         If Not SideSet('OUT_P') Then Errs.Add('Out + needs a net or pins.');
@@ -1088,6 +1135,9 @@ Begin
         If (FieldVal('SMPS_TOPOLOGY') <> '') And
            (UpperCase(FieldVal('REGULATOR_TYPE')) <> 'SMPS') Then
             Warns.Add('SMPS_TOPOLOGY is set but REGULATOR_TYPE is not SMPS.');
+        If (Pos(',', FieldVal('SW1_NET')) > 0) And
+           (UpperCase(FieldVal('SMPS_TOPOLOGY')) <> 'BUCK') Then
+            Errs.Add('SW1_NET lists several phases - multiphase needs SMPS_TOPOLOGY = BUCK.');
     End;
 
     If (FieldVal('EXTRA_PINS') <> '') And (FieldVal('PINS_ONLY') = '') Then
@@ -1440,6 +1490,7 @@ Begin
         Cb.Items.Add('SERIES       - resistance between two nets');
         Cb.Items.Add('REGULATOR    - LDO / SMPS');
         Cb.Items.Add('PATH         - external-FET SMPS switch path');
+        Cb.Items.Add('POWERSTAGE   - DrMOS: HS + LS FET in one part');
         Cb.Items.Add('(none)       - remove this channel''s parameters');
 
         Cb := FYPAParamForm.cbMode;

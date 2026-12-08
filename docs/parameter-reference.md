@@ -16,6 +16,7 @@ define the power-delivery topology:
 | `SINK`       | `PDN_I`, `PDN_P_NET`, `PDN_N_NET` - *or* `PDN_I`, `PDN_NET`                                              | Current sink  (e.g. an IC load)                   |
 | `SERIES`     | `PDN_R`, `PDN_P_NET`\*, `PDN_N_NET`\*                                                                   | Series resistance / fuse / ferrite / inductor DCR (rail bridge)       |
 | `PATH`       | `PDN_R`; optional pin filters; optional `PDN_SMPS_HOST`                                               | External-FET SMPS path (HS/LS/shunt/L) - bound to a REGULATOR stage   |
+| `POWERSTAGE` | `PDN_HS_R`, `PDN_LS_R`, `PDN_VIN_NET`, `PDN_SW_NET`, `PDN_PGND_NET`; optional `*_PINS`, `PDN_SMPS_HOST` | DrMOS / smart power stage (HS + LS FET in one part) - bound to a BUCK stage |
 | `REGULATOR`  | `PDN_V`, `PDN_REGULATOR_TYPE`, `PDN_REGULATOR_EFFICIENCY`, optional `PDN_QUIESCENT` - *or* `PDN_GAIN`, plus `PDN_OUT_*` / `PDN_IN_*` nets; for external FETs also `PDN_SMPS_TOPOLOGY` and `PDN_SW1_NET` / `PDN_SW2_NET` | On-board regulator (LDO / buck / boost / inverter) - models BOTH input and output rails  |
 
 Optional two-terminal helpers (SOURCE / SINK):
@@ -281,7 +282,9 @@ External FETs: put `PDN_SMPS_TOPOLOGY` (`BUCK` / `BOOST` / `BUCKBOOST` -
 not `INVERTER`, which is internal-FET only) and switch-node nets on the
 controller; mark FETs / shunt / L as `PDN_ROLE=PATH` with `PDN_R`. Host
 binding is automatic among controllers that declare a switch stage;
-`PDN_SMPS_HOST` is only a disambiguation fallback. See
+`PDN_SMPS_HOST` is only a disambiguation fallback. A DrMOS is one
+`PDN_ROLE=POWERSTAGE` part instead of two FETs, and a multiphase buck
+lists its switch nodes in `PDN_SW1_NET=SW_A,SW_B,...`. See
 [External-FET SMPS](user-guide/04-regulators.md#47-external-fet-smps-path--topology).
 
 | Regulator type            | Gain                                              |

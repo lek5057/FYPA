@@ -30,6 +30,12 @@ full build pipeline (avoids circular imports with ``fypa.rail_groups``).
   last load, where n counts candidates not already drawn on that net. Invariant:
   every port ends at a wire endpoint (wired, tagged or grounded). Tests:
   `tests/test_topology_rows.py`.
+- **External-FET / DrMOS stages** (both layouts): `metadata/stages.py`
+  folds a regulator's bound switch stage into the regulator block - IN_P is
+  redrawn on the stage's input rail (`external_stage.in_terminal`) and the
+  stage's own SERIES bridges onto a switch node are hidden, so a 3-phase
+  stage reads `+12V -> U2 (BUCK 3-phase) -> VCORE`. The tooltip lists the
+  parts per phase. Tests: `tests/test_smps_powerstage.py`.
 - **`"columns"`** (the API default; the viewer no longer offers it) - the
   single-chain column layout below. Everything from here down describes it.
 

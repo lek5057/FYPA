@@ -284,7 +284,8 @@ _SHEET_OVERRIDE_KEY_RE = re.compile(
 _RESISTOR_LIKE_ROLES: frozenset[str] = frozenset({"SERIES"})
 
 VALID_ROLES: frozenset[str] = (
-    frozenset({"SOURCE", "SINK", "REGULATOR", "PATH", "FREEWHEEL"})
+    frozenset({"SOURCE", "SINK", "REGULATOR", "PATH", "FREEWHEEL",
+               "POWERSTAGE"})
     | _RESISTOR_LIKE_ROLES
 )
 
@@ -400,7 +401,23 @@ _KNOWN_SUFFIXES_BY_ROLE: dict[str, frozenset[str]] = {
         "DUTY", "R", "P_NET", "N_NET", "P_PINS", "N_PINS", "IGNORE_PINS",
         "SMPS_HOST",
     }) | _PART_WIDE_PIN_FILTER_SUFFIXES,
+    # An integrated power stage (DrMOS / smart power stage): the high-side
+    # and low-side FETs of one buck phase in a single package. Three power
+    # terminals - VIN, SW (phase) and PGND - instead of a PATH part's two;
+    # parsed into one HS and one LS PATH element (see _parse_powerstage).
+    "POWERSTAGE": frozenset({
+        "HS_R", "LS_R",
+        "VIN_NET", "SW_NET", "PGND_NET", "VIN_PINS", "SW_PINS", "PGND_PINS",
+        "IGNORE_PINS", "SMPS_HOST",
+    }) | _PART_WIDE_PIN_FILTER_SUFFIXES,
 }
+
+# POWERSTAGE terminal pairs: (leg, P net, N net, P pins, N pins). Both legs
+# share the switch node as their N side; the binder orients the LS leg.
+_POWERSTAGE_TERMINAL_PAIRS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("HS", "VIN_NET", "SW_NET", "VIN_PINS", "SW_PINS"),
+    ("LS", "PGND_NET", "SW_NET", "PGND_PINS", "SW_PINS"),
+)
 
 _ALL_INHERITABLE_SUFFIXES: frozenset[str] = frozenset().union(
     *(_KNOWN_SUFFIXES_BY_ROLE.values())
@@ -450,6 +467,7 @@ _TERMINAL_SUFFIXES_BY_ROLE: dict[str, frozenset[str]] = {
     "SERIES": _TWO_TERMINAL_SUFFIXES,
     "PATH": _TWO_TERMINAL_SUFFIXES,
     "FREEWHEEL": _TWO_TERMINAL_SUFFIXES,
+    "POWERSTAGE": frozenset({"SW_NET", "SW_PINS"}),
 }
 
 
@@ -1027,6 +1045,13 @@ def _unindexed_has_defining_terminals(
             or _ci_get(params, _channel_key("OUT_N_PINS", None)) is not None
         )
         return has_out_p and has_out_n
+    if role == "POWERSTAGE":
+        return all(
+            _ci_get(params, _channel_key(net, None)) is not None
+            or _ci_get(params, _channel_key(pins, None)) is not None
+            for net, pins in (("VIN_NET", "VIN_PINS"), ("SW_NET", "SW_PINS"),
+                              ("PGND_NET", "PGND_PINS"))
+        )
     return False
 
 
@@ -1090,7 +1115,7 @@ def _channel_label(designator: str, index: int | None) -> str:
 # channel itself or inherited from the unindexed template) to be present.
 _VALUE_SUFFIX_BY_ROLE: dict[str, str] = {
     "SOURCE": "V", "SINK": "I", "SERIES": "R", "REGULATOR": "V",
-    "PATH": "R", "FREEWHEEL": "DUTY",
+    "PATH": "R", "FREEWHEEL": "DUTY", "POWERSTAGE": "HS_R",
 }
 
 
@@ -3675,6 +3700,17 @@ class PathSpec(_BaseSpec):
     n: TerminalSpec
     channel_index: int | None = None
     smps_host: str | None = None  # explicit PDN_SMPS_HOST designator
+    # "HS" / "LS" when this element is one leg of a PDN_ROLE=POWERSTAGE part
+    # (DrMOS); None for an ordinary PATH part.
+    stage_leg: str | None = None
+
+    @property
+    def label(self) -> str:
+        """Diagnostic label: ``PATH on L1`` / ``POWERSTAGE on Q5 (HS)``."""
+        base = _channel_label(self.designator, self.channel_index)
+        if self.stage_leg:
+            return f"POWERSTAGE on {base} ({self.stage_leg})"
+        return f"PATH on {base}"
 
 
 @dataclass(frozen=True)
@@ -3714,7 +3750,9 @@ class SwitchPathLeg:
     external low-side FET) or a FREEWHEEL diode."""
 
     designator: str
-    kind: str  # "ls_in" | "ls_out" | "freewheel"
+    # "ls_in" | "ls_out" | "freewheel", or "phase": a multiphase buck's
+    # non-master inductor, carrying the master phase's current (coeff 1.0)
+    kind: str
     resistance: float
     p: TerminalSpec
     n: TerminalSpec
@@ -3739,6 +3777,9 @@ class RegulatorSpec(_BaseSpec):
     smps_topology: str | None = None  # BUCK | BOOST | BUCKBOOST | INVERTER
     sw1_net: str | None = None  # switch-node net name (annotation)
     sw2_net: str | None = None  # second switch-node net name (BUCKBOOST)
+    # Every phase's switch node, master first: a PDN_SW1_NET comma list on a
+    # multiphase buck, or just (sw1_net,). Empty when SW1_NET is unset.
+    sw_phase_nets: tuple[str, ...] = ()
     switch_path_legs: tuple[SwitchPathLeg, ...] = ()
     vin_sense_p: TerminalSpec | None = None  # VIN-side sense pads (from HS bridge)
     vin_sense_n: TerminalSpec | None = None
@@ -3751,6 +3792,12 @@ class RegulatorSpec(_BaseSpec):
     # FET. Not None also means the cut was relocated onto an external part,
     # which is what makes the element's input draw i_v rather than gain*i_v.
     cut_resistance: float | None = None
+    # External-FET stage parts (set by finalize_smps_stages), for display:
+    # every PATH / POWERSTAGE designator bound to this regulator, and per
+    # switch node (phase, master first) the designators touching it. The
+    # topology map folds these into the regulator block.
+    stage_parts: tuple[str, ...] = ()
+    stage_phases: tuple[tuple[str, tuple[str, ...]], ...] = ()
     # Non-synchronous buck (set by finalize_freewheel_diodes): the duty cycle
     # D = Vout / Vin. The element's own current i_v is then the switch pins'
     # share, D of the output current; the freewheel leg carries the rest,
@@ -4003,7 +4050,9 @@ def _resolve_remote_sense(
                 f"source has no copper return to sense; use PDN_P_NET / "
                 f"PDN_N_NET to sense the return")
             return None
-        net = _terminal_net_name(proj, term)
+        # A deferred (pinless) regulator OUT_P only knows its net by name.
+        net = (term.requested_net if term.is_empty
+               else _terminal_net_name(proj, term))
         spec, errs, _tier = _resolve_terminal_multi(
             proj, des, net, pins, enabled_layers,
             f"{role_diag} {side}sense", warnings=result.warnings,
@@ -4656,7 +4705,8 @@ def _parse_sink(comp, proj, enabled_layers, result,
 def _parse_two_terminal(comp, proj, enabled_layers, result,
                         net_remap=None, supply_map=None, only_indices=None,
                         series_graph=None, *, role_raw, spec_factory,
-                        value_suffix="R", value_rule=None):
+                        value_suffix="R", value_rule=None,
+                        terminal_pairs=None):
     """Shared parser for the two-terminal roles (SERIES, PATH, FREEWHEEL).
 
     They differ only in the role label used in diagnostics, in the value
@@ -4667,6 +4717,11 @@ def _parse_two_terminal(comp, proj, enabled_layers, result,
     positive resistance. Keeping one body is the point: the pin filters,
     auto-inference and multi-channel diagnostics below were duplicated once
     already.
+
+    *terminal_pairs* (POWERSTAGE) replaces the single ``P_NET``/``N_NET``
+    pair with several ``(leg, p_net, n_net, p_pins, n_pins)`` suffix tuples:
+    each channel then yields one spec per pair (the factory also receives
+    ``leg``, and may return ``None`` to reject it), no auto-inference.
     """
     if value_rule is None:
         def value_rule(v):
@@ -4741,6 +4796,39 @@ def _parse_two_terminal(comp, proj, enabled_layers, result,
                     f"{value_diag}: {_channel_key(value_suffix, idx)} {why}, "
                     f"got {r}",
                 )
+                continue
+            if terminal_pairs is not None:
+                # Multi-terminal part (POWERSTAGE): one spec per pair, and
+                # all or nothing - half a power stage (HS without its LS)
+                # would solve a switch node with the wrong current balance.
+                legs: list = []
+                for leg, p_net_sfx, n_net_sfx, p_pins_sfx, n_pins_sfx in (
+                        terminal_pairs):
+                    pair = _resolve_two_terminal(
+                        proj, pcb_idx, params,
+                        _channel_key(p_net_sfx, idx),
+                        _channel_key(n_net_sfx, idx),
+                        _channel_key(p_pins_sfx, idx),
+                        _channel_key(n_pins_sfx, idx),
+                        enabled_layers, inst_diag, result,
+                        net_remap=net_remap,
+                        sch_lookup_designator=comp.lookup_designator,
+                        schdoc_name=comp.schdoc_name,
+                        param_diag=value_diag,
+                        ignore_pins=ignore_pins,
+                        allow_pins=allow_pins,
+                    )
+                    spec = None if pair is None else spec_factory(
+                        designator=pcb_des, schdoc_name=comp.schdoc_name,
+                        value=r, p=pair[0], n=pair[1], channel_index=idx,
+                        params=params, result=result, diag=value_diag,
+                        leg=leg,
+                    )
+                    if spec is None:
+                        legs = []
+                        break
+                    legs.append(spec)
+                specs.extend(legs)
                 continue
             given = any(
                 _ci_get(params, _channel_key(k, idx)) is not None
@@ -4839,6 +4927,32 @@ def _path_spec_factory(*, params, value, channel_index, result, diag, **kw):
         resistance=value,
         channel_index=channel_index,
         smps_host=smps_host_raw.strip() if smps_host_raw else None,
+        **kw,
+    )
+
+
+def _powerstage_spec_factory(*, params, value, channel_index, result, diag,
+                             leg, **kw):
+    """One leg of a POWERSTAGE: ``value`` is PDN_HS_R; the LS leg reads
+    PDN_LS_R. Returns ``None`` (with an error) when LS_R is unusable."""
+    if leg == "HS":
+        r = value
+    else:
+        ls_key = _channel_key("LS_R", channel_index)
+        r = _require_value(params, ls_key, diag, result)
+        if r is None:
+            return None
+        if r <= 0:
+            _append_error_once(
+                result, f"{diag}: {ls_key} must be positive, got {r}",
+            )
+            return None
+    smps_host_raw = _ci_get(params, _channel_key("SMPS_HOST", channel_index))
+    return PathSpec(
+        resistance=r,
+        channel_index=channel_index,
+        smps_host=smps_host_raw.strip() if smps_host_raw else None,
+        stage_leg=leg,
         **kw,
     )
 
@@ -5500,6 +5614,83 @@ def _resolve_regulator_gain(
     return gain, reg_type, eff, True
 
 
+def _resolve_regulator_port(
+    proj, pcb_idx, params, idx, port, enabled_layers, inst_diag, value_diag,
+    result, *, external_stage, comp, net_remap, ignore_pins, allow_pins,
+):
+    """Resolve a regulator's IN or OUT port (``port``) to (P, N) terminals.
+
+    On an external-FET stage (``external_stage``: PDN_SW1_NET / PDN_SW2_NET
+    set), the controller may have no pin on the P net at all: a multiphase PWM
+    controller drives DrMOS parts and runs from its own VCC rail, and its
+    VSEN pin is often on a separate sense net. The P side then comes back
+    *deferred*, as a pinless :class:`TerminalSpec` that carries only
+    ``requested_net``. ``finalize_smps_stages`` gives it real pads from the
+    stage (the inductor and the high-side part), or refuses the regulator
+    when nothing binds. The N (ground) side is always resolved on the
+    controller."""
+    p_net_key = _channel_key(f"{port}_P_NET", idx)
+    n_net_key = _channel_key(f"{port}_N_NET", idx)
+    p_pins_key = _channel_key(f"{port}_P_PINS", idx)
+    n_pins_key = _channel_key(f"{port}_N_PINS", idx)
+
+    def _pair(into: AnnotationResult):
+        return _resolve_two_terminal(
+            proj, pcb_idx, params, p_net_key, n_net_key, p_pins_key,
+            n_pins_key, enabled_layers, f"{inst_diag} {port}", into,
+            net_remap=net_remap,
+            sch_lookup_designator=comp.lookup_designator,
+            schdoc_name=comp.schdoc_name,
+            param_diag=f"{value_diag} {port}",
+            ignore_pins=ignore_pins,
+            allow_pins=allow_pins,
+        )
+
+    if not external_stage:
+        return _pair(result)
+    scratch = AnnotationResult()
+    pair = _pair(scratch)
+
+    def _merge() -> None:
+        result.warnings.extend(scratch.warnings)
+        for err in scratch.errors:
+            _append_error_once(result, err)
+
+    p_net = _ci_get(params, p_net_key)
+    if (pair is not None or p_net is None
+            or _ci_get(params, p_pins_key) is not None
+            or not _net_indices_by_name(proj, p_net.strip())):
+        _merge()
+        return pair
+    side_warnings: list[str] = []
+
+    def _side(net, pins, side):
+        return _resolve_terminal(
+            proj, pcb_idx, net, pins, enabled_layers,
+            f"{inst_diag} {port} {side}-terminal",
+            warnings=side_warnings, net_remap=net_remap,
+            sch_lookup_designator=comp.lookup_designator,
+            schdoc_name=comp.schdoc_name,
+            ignore_pins=ignore_pins, allow_pins=allow_pins,
+        )
+
+    p_spec, _p_err, _ = _side(p_net, None, "P")
+    if p_spec is not None:
+        _merge()  # the P side resolves, so the failure is something else
+        return None
+    n_spec, n_err, _ = _side(_ci_get(params, n_net_key),
+                             _split_pin_list(_ci_get(params, n_pins_key)), "N")
+    if n_spec is None or n_err:
+        _merge()
+        return None
+    result.warnings.extend(side_warnings)
+    result.infos.append(
+        f"{inst_diag}: no pin on {p_net_key}={p_net!r} - the {port} point is "
+        f"taken from the external switch stage instead"
+    )
+    return TerminalSpec(pins=(), requested_net=p_net.strip()), n_spec
+
+
 def _parse_regulator(comp, proj, enabled_layers, result,
                      net_remap=None, supply_map=None, only_indices=None,
                      series_graph=None, declared_supply=None):
@@ -5613,29 +5804,21 @@ def _parse_regulator(comp, proj, enabled_layers, result,
                     f"({vin_max:g} V) is below "
                     f"{_channel_key('VIN_MIN', idx)} ({vin_min:g} V)")
                 continue
-            out = _resolve_two_terminal(
-                proj, pcb_idx, params,
-                _channel_key("OUT_P_NET", idx), _channel_key("OUT_N_NET", idx),
-                _channel_key("OUT_P_PINS", idx), _channel_key("OUT_N_PINS", idx),
-                enabled_layers, f"{inst_diag} OUT", result,
-                net_remap=net_remap,
-                sch_lookup_designator=comp.lookup_designator,
-                schdoc_name=comp.schdoc_name,
-                param_diag=f"{value_diag} OUT",
-                ignore_pins=ignore_pins,
-                allow_pins=allow_pins,
+            # A controller of an external-FET stage need not have pins on
+            # IN_P / OUT_P: see _resolve_regulator_port.
+            external_stage = bool(
+                (_ci_get(params, _channel_key("SW1_NET", idx)) or "").strip()
+                or (_ci_get(params, _channel_key("SW2_NET", idx)) or "").strip()
             )
-            in_ = _resolve_two_terminal(
-                proj, pcb_idx, params,
-                _channel_key("IN_P_NET", idx), _channel_key("IN_N_NET", idx),
-                _channel_key("IN_P_PINS", idx), _channel_key("IN_N_PINS", idx),
-                enabled_layers, f"{inst_diag} IN", result,
-                net_remap=net_remap,
-                sch_lookup_designator=comp.lookup_designator,
-                schdoc_name=comp.schdoc_name,
-                param_diag=f"{value_diag} IN",
-                ignore_pins=ignore_pins,
-                allow_pins=allow_pins,
+            out, in_ = (
+                _resolve_regulator_port(
+                    proj, pcb_idx, params, idx, port, enabled_layers,
+                    inst_diag, value_diag, result,
+                    external_stage=external_stage, comp=comp,
+                    net_remap=net_remap, ignore_pins=ignore_pins,
+                    allow_pins=allow_pins,
+                )
+                for port in ("OUT", "IN")
             )
             if out is None or in_ is None:
                 continue
@@ -5668,7 +5851,29 @@ def _parse_regulator(comp, proj, enabled_layers, result,
                     f"not sit above its output - use "
                     f"{_channel_key('VIN_MIN', idx)} for its lowest input")
                 continue
-            sw1_net = _ci_get(params, _channel_key("SW1_NET", idx))
+            # A multiphase buck lists one switch node per phase:
+            # PDN_SW1_NET=SW_A,SW_B,SW_C. The first phase is the master.
+            sw1_key = _channel_key("SW1_NET", idx)
+            sw1_raw = _ci_get(params, sw1_key)
+            sw_phase_nets = tuple(
+                n.strip() for n in (sw1_raw or "").split(",") if n.strip()
+            )
+            if len(sw_phase_nets) > 1 and smps_topology != "BUCK":
+                _append_error_once(
+                    result,
+                    f"{value_diag}: {sw1_key}={sw1_raw!r} lists "
+                    f"{len(sw_phase_nets)} phases - multiphase switch nodes "
+                    f"need PDN_SMPS_TOPOLOGY=BUCK",
+                )
+                continue
+            if len({n.upper() for n in sw_phase_nets}) != len(sw_phase_nets):
+                _append_error_once(
+                    result,
+                    f"{value_diag}: {sw1_key}={sw1_raw!r} names a switch "
+                    f"node more than once",
+                )
+                continue
+            sw1_net = sw_phase_nets[0] if sw_phase_nets else sw1_raw
             sw2_net = _ci_get(params, _channel_key("SW2_NET", idx))
             specs.append(RegulatorSpec(
                 designator=pcb_des, schdoc_name=comp.schdoc_name,
@@ -5683,6 +5888,7 @@ def _parse_regulator(comp, proj, enabled_layers, result,
                 smps_topology=smps_topology,
                 sw1_net=sw1_net,
                 sw2_net=sw2_net,
+                sw_phase_nets=sw_phase_nets,
                 out_sense_p=sense[0],
                 out_sense_n=sense[1],
                 v_min=v_range[0], v_max=v_range[1],
@@ -5703,6 +5909,23 @@ def _parse_path(comp, proj, enabled_layers, result,
     )
 
 
+def _parse_powerstage(comp, proj, enabled_layers, result,
+                      net_remap=None, supply_map=None, only_indices=None,
+                      series_graph=None, **_kw):
+    """Parse ``PDN_ROLE=POWERSTAGE`` channels - an integrated DrMOS / smart
+    power stage. Each channel becomes two :class:`PathSpec` legs, HS
+    (VIN to SW, ``PDN_HS_R``) and LS (PGND to SW, ``PDN_LS_R``), which
+    ``finalize_smps_stages`` binds exactly as discrete HS / LS FET parts.
+    Pads on other nets (VCC, PWM, BOOT, IMON ...) are never part of a leg."""
+    return _parse_two_terminal(
+        comp, proj, enabled_layers, result,
+        net_remap=net_remap, supply_map=supply_map,
+        only_indices=only_indices, series_graph=series_graph,
+        role_raw="POWERSTAGE", spec_factory=_powerstage_spec_factory,
+        value_suffix="HS_R", terminal_pairs=_POWERSTAGE_TERMINAL_PAIRS,
+    )
+
+
 _PARSER_BY_ROLE = {
     "SOURCE": _parse_source,
     "SINK": _parse_sink,
@@ -5710,6 +5933,7 @@ _PARSER_BY_ROLE = {
     "REGULATOR": _parse_regulator,
     "PATH": _parse_path,
     "FREEWHEEL": _parse_freewheel,
+    "POWERSTAGE": _parse_powerstage,
 }
 
 
@@ -6778,6 +7002,8 @@ def _describe_directive(d: DirectiveSpec) -> str:
             _describe_terminal("P", d.p) + "\n" + _describe_terminal("N", d.n)
     if isinstance(d, PathSpec):
         host = f", host={d.smps_host}" if d.smps_host else ""
+        if d.stage_leg:
+            host += f", POWERSTAGE {d.stage_leg} leg"
         return head + f"  R={d.resistance:g} Ω{host}\n" + \
             _describe_terminal("P", d.p) + "\n" + _describe_terminal("N", d.n)
     if isinstance(d, FreewheelSpec):
@@ -6794,8 +7020,11 @@ def _describe_directive(d: DirectiveSpec) -> str:
                 extra += ", adaptive"
         if d.smps_topology:
             extra += f", topo={d.smps_topology}"
-        if d.switch_path_legs:
-            extra += f", {len(d.switch_path_legs)} LS leg(s)"
+        if len(d.sw_phase_nets) > 1:
+            extra += f", {len(d.sw_phase_nets)} phases"
+        n_ls = sum(1 for leg in d.switch_path_legs if leg.kind != "phase")
+        if n_ls:
+            extra += f", {n_ls} LS leg(s)"
         if d.cut_resistance is not None:
             extra += f", Rcut={d.cut_resistance:g} Ω"
         if d.freewheel_duty is not None:
