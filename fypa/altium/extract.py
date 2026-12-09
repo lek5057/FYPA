@@ -507,6 +507,11 @@ class RawSchComponent:
     # Pin designators (upper-cased) marked PDN_IGNORE on the schematic pin
     # itself. Empty when no pin-level ignore parameters were found.
     ignored_pins: frozenset[str] = frozenset()
+    # Altium CurrentPartId: which sub-part of a multi-part symbol this
+    # placement is (1 = part A). The sub-parts of one physical component are
+    # separate placements, possibly on different sheets, each with its own
+    # copy of the parameters.
+    part_id: int = 1
 
 
 def _component_kind_value(comp) -> int:
@@ -523,6 +528,14 @@ def _component_kind_value(comp) -> int:
         return int(getattr(kind, "value", kind) or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _current_part_id(comp) -> int:
+    """Altium ``CurrentPartId`` of a schematic placement (1 when absent)."""
+    try:
+        return max(1, int(getattr(comp, "current_part_id", 1) or 1))
+    except (TypeError, ValueError):
+        return 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -2032,6 +2045,7 @@ def _extract_sch_component(
         pin_designators=tuple(pins),
         component_kind=_component_kind_value(comp),
         ignored_pins=ignored_pins if ignored_pins is not None else frozenset(),
+        part_id=_current_part_id(comp),
     )
 
 

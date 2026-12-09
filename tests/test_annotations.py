@@ -8457,3 +8457,102 @@ def test_degraded_net_guess_does_not_leak_into_allowlist_error():
     assert "no allowlisted pad on net 'VCC'" in joined
     assert "'3'" in joined       # the pad actually on VCC
     assert "'2'" not in joined   # the pad on the failed guess VCC.4
+
+
+# --- multi-part symbols split across sheets ------------------------------
+
+
+def _split_multipart_proj(params_a, params_b, *, part_b=2, ignore_b=()):
+    """U5 sub-part A on Power.SchDoc (pin 1) and B on Rails.SchDoc (pin 2)."""
+    return _minimal_proj(
+        nets=(RawNet("GND"), RawNet("+3V3")),
+        sch_components=(
+            RawSchComponent(
+                designator="U5", schdoc_name="Power.SchDoc",
+                parameters=params_a, pin_designators=("1",), part_id=1,
+            ),
+            RawSchComponent(
+                designator="U5", schdoc_name="Rails.SchDoc",
+                parameters=params_b, pin_designators=("2",),
+                ignored_pins=frozenset(ignore_b), part_id=part_b,
+            ),
+        ),
+        pcb_components=(
+            RawPcbComponent(
+                designator="U5", center=Pt2D(0, 0), rotation_deg=0.0,
+                layer_name="TOP", footprint="QFN", source_designator="U5",
+            ),
+        ),
+        pads=(_pad(0, "1", 1), _pad(0, "2", 0, 1)),
+    )
+
+
+_U5_SINK = {
+    "PDN_ROLE": "SINK", "PDN_I": "2A",
+    "PDN_P_NET": "+3V3", "PDN_N_NET": "GND",
+}
+
+
+def test_split_multipart_is_one_part_without_duplicate_warning():
+    result = parse_annotations(
+        _split_multipart_proj(dict(_U5_SINK), dict(_U5_SINK)),
+        enabled_layers=[1],
+    )
+    assert result.ok, result.errors
+    assert not any("multiple schdocs" in w for w in result.warnings)
+    sinks = [d for d in result.directives if isinstance(d, SinkSpec)]
+    assert len(sinks) == 1
+    assert sinks[0].current == pytest.approx(2.0)
+
+
+def test_split_multipart_merges_keys_from_each_subpart():
+    # Values on A, the nets only on B: together they define the sink.
+    result = parse_annotations(
+        _split_multipart_proj(
+            {"PDN_ROLE": "SINK", "PDN_I": "2A"},
+            {"PDN_ROLE": "SINK", "PDN_P_NET": "+3V3", "PDN_N_NET": "GND"},
+        ),
+        enabled_layers=[1],
+    )
+    assert result.ok, result.errors
+    sinks = [d for d in result.directives if isinstance(d, SinkSpec)]
+    assert len(sinks) == 1
+
+
+def test_split_multipart_merge_only_adds_new_keys():
+    # B's differing PDN_I is not new - A's value stands, with no warning.
+    result = parse_annotations(
+        _split_multipart_proj(dict(_U5_SINK), {**_U5_SINK, "PDN_I": "3A"}),
+        enabled_layers=[1],
+    )
+    assert result.ok, result.errors
+    assert not any("U5" in w for w in result.warnings)
+    sinks = [d for d in result.directives if isinstance(d, SinkSpec)]
+    assert len(sinks) == 1
+    assert sinks[0].current == pytest.approx(2.0)
+
+
+def test_split_multipart_unannotated_subpart_adds_nothing():
+    result = parse_annotations(
+        _split_multipart_proj(dict(_U5_SINK), {"PDN_I": "9A"}),
+        enabled_layers=[1],
+    )
+    assert result.ok, result.errors
+    sinks = [d for d in result.directives if isinstance(d, SinkSpec)]
+    assert sinks[0].current == pytest.approx(2.0)
+
+
+def test_same_part_id_on_two_sheets_is_still_a_duplicate():
+    result = parse_annotations(
+        _split_multipart_proj(dict(_U5_SINK), dict(_U5_SINK), part_b=1),
+        enabled_layers=[1],
+    )
+    assert any("U5: appears in multiple schdocs" in w for w in result.warnings)
+
+
+def test_split_multipart_rows_pool_pin_ignores_across_sheets():
+    from fypa.altium.annotations import _sch_ignored_pins
+
+    proj = _split_multipart_proj({}, {}, ignore_b=("2",))
+    assert _sch_ignored_pins(proj, "U5", "Power.SchDoc") == frozenset({"2"})
+    assert _sch_ignored_pins(proj, "U5", None) == frozenset({"2"})

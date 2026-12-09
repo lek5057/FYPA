@@ -736,6 +736,20 @@ def _sheet_key(name: str | None) -> str:
     return (name or "").replace("\\", "/").strip().lower()
 
 
+def _is_split_multipart(rows) -> bool:
+    """Whether same-designator schematic rows are the sub-parts of one part.
+
+    A multi-part symbol (U1A on one sheet, U1B on another) is placed once per
+    sub-part, each placement with its own ``part_id``. Rows whose part ids
+    are all different are therefore one physical component, wherever they
+    sit; a repeated part id means a genuinely duplicated designator.
+    """
+    if len(rows) < 2:
+        return False
+    ids = [getattr(r, "part_id", 1) for r in rows]
+    return len(set(ids)) == len(ids)
+
+
 def _sch_component_rows(
     proj: ExtractedProject,
     lookup_designator: str,
@@ -743,9 +757,10 @@ def _sch_component_rows(
 ) -> list:
     """Schematic component rows for one designator, scoped to a single sheet.
 
-    A multi-part symbol contributes one row per part (all sharing the
-    designator and sheet), so callers get every part of the same physical
-    component - but never rows from a *different* placement.
+    A multi-part symbol contributes one row per part, so callers get every
+    part of the same physical component - but never rows from a *different*
+    placement. Sub-parts placed on different sheets (see
+    :func:`_is_split_multipart`) are returned together, whatever the hint.
 
     Sheet selection, in order:
 
@@ -765,6 +780,8 @@ def _sch_component_rows(
     rows = [c for c in proj.sch_components if c.designator.upper() == lu]
     if not rows:
         return []
+    if _is_split_multipart(rows):
+        return rows
 
     target = _sheet_key(schdoc_name)
     if target:
@@ -2191,6 +2208,26 @@ def _instance_resolver(proj: ExtractedProject) -> InstanceLocalNetResolver:
     return entry[1]
 
 
+def _merged_subpart_parameters(rows) -> dict[str, str]:
+    """One parameter set for the sub-parts of a multi-part component.
+
+    The parameters are saved to every sub-part (FYPA_PdnParams.pas writes
+    them all), so the first annotated sub-part is taken as is; another sub-
+    part only adds keys it does not have yet (compared case-insensitively).
+    Sub-parts without PDN annotation contribute nothing.
+    """
+    merged: dict[str, str] = {}
+    seen: set[str] = set()
+    for row in rows:
+        if not _is_pdn_annotated(row.parameters):
+            continue
+        for key, value in row.parameters.items():
+            if key.upper() not in seen:
+                seen.add(key.upper())
+                merged[key] = value
+    return merged
+
+
 def _iter_pdn_parameter_sources(
     proj: ExtractedProject,
     result: AnnotationResult | None = None,
@@ -2211,14 +2248,29 @@ def _iter_pdn_parameter_sources(
     sch_with_role: set[str] = set()
     occupied_pcb_indices: set[int] = set()
 
+    rows_by_des: dict[str, list] = {}
+    for comp in proj.sch_components:
+        rows_by_des.setdefault(comp.designator.upper(), []).append(comp)
+    # Sub-parts of one multi-part component become one source (see
+    # _merged_subpart_parameters); this maps the designator to its index.
+    merged_source: dict[str, int] = {}
+
     for comp in proj.sch_components:
         if not _is_pdn_annotated(comp.parameters):
             continue
-        sch_with_role.add(comp.designator.upper())
+        des_u = comp.designator.upper()
+        sch_with_role.add(des_u)
+        if _is_split_multipart(rows_by_des[des_u]):
+            if des_u in merged_source:
+                continue
+            merged_source[des_u] = len(sources)
+            params = _merged_subpart_parameters(rows_by_des[des_u])
+        else:
+            params = comp.parameters
         sources.append(PdnParameterSource(
             designator=comp.designator,
             schdoc_name=comp.schdoc_name,
-            parameters=comp.parameters,
+            parameters=params,
             sch_lookup_designator=comp.designator,
         ))
 
