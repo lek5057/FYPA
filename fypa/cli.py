@@ -605,17 +605,20 @@ else:
 # fingerprint. If you edit one in a way that changes the bytes, the next
 # load invalidates the cached LoadedProject. Anything that affects the
 # raw extract / geometry build / annotation parse belongs here.
+#
+# The design-side packages are listed WHOLE: a hand-kept file list missed
+# altium/smps_stage.py (the parse binds DrMOS / external-FET stages there),
+# so a fix to it was hidden behind the old cached parse. New modules in
+# these packages are covered without anyone remembering to add them.
+def _design_package_sources(*packages: str) -> tuple[Path, ...]:
+    return tuple(src for pkg in packages
+                 for src in sorted((_PKG_DIR / pkg).glob("*.py")))
+
+
 _DESIGN_TOOL_SOURCES: tuple[Path, ...] = (
-    _PKG_DIR / "altium" / "extract.py",
-    _PKG_DIR / "altium" / "annotations.py",
+    *_design_package_sources("altium", "gerber", "kicad"),
     _PKG_DIR / "altium_geometry.py",
-    _PKG_DIR / "altium" / "loader.py",
-    _PKG_DIR / "altium" / "variants.py",
-    _PKG_DIR / "gerber" / "extract.py",
-    _PKG_DIR / "gerber" / "loader.py",
-    _PKG_DIR / "kicad" / "__init__.py",
-    _PKG_DIR / "kicad" / "extract.py",
-    _PKG_DIR / "kicad" / "sexpr.py",
+    _PKG_DIR / "worst_case.py",   # NO_DROPOUT_TOPOLOGIES, read by the parse
 )
 
 # Additional tool-side source files whose CONTENT HASH feeds into the

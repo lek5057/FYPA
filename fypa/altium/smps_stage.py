@@ -10,6 +10,7 @@ buck's catch diode) with a ``"freewheel"`` :class:`SwitchPathLeg`.
 from __future__ import annotations
 
 import logging
+import re
 from collections import defaultdict
 from dataclasses import replace
 
@@ -22,6 +23,7 @@ from fypa.altium.annotations import (
     SwitchPathLeg,
     TerminalSpec,
     _append_error_once,
+    _channel_label,
     _net_indices_by_name,
 )
 from fypa.altium.extract import ExtractedProject, NO_NET
@@ -162,6 +164,49 @@ def _regulator_sw_nets(
     return frozenset(nets)
 
 
+def _named_hosts(
+    name: str, regulators: list[RegulatorSpec],
+) -> list[RegulatorSpec]:
+    """Regulators a ``PDN_SMPS_HOST`` value names.
+
+    ``U1#2`` is channel 2 of U1 - the label FYPA uses in its messages, and
+    the only way to point at one rail of a multi-rail controller. A bare
+    ``U1`` names every channel on U1; the caller narrows that by switch
+    node."""
+    key = name.strip().upper()
+    by_label = [r for r in regulators
+                if _channel_label(r.designator, r.channel_index).upper() == key]
+    if by_label:
+        return by_label
+    return [r for r in regulators if r.designator.upper() == key]
+
+
+def _channel_choices(regs: list[RegulatorSpec]) -> str:
+    return ", ".join(_channel_label(r.designator, r.channel_index)
+                     for r in regs)
+
+
+def _no_host(
+    diag: str, name: str, regulators: list[RegulatorSpec],
+    result: AnnotationResult,
+) -> str:
+    """The error for a PDN_SMPS_HOST that names no loaded regulator.
+
+    A rail that failed its own parse is missing from ``regulators`` even
+    though its name is right; listing only the loaded ones then reads as a
+    typo. Its own error is already in ``result``, so point at that."""
+    label = re.escape(name.strip())
+    own = re.compile(rf"^REGULATOR on {label}(#\d+)?[ :]", re.IGNORECASE)
+    if any(own.match(e) for e in result.errors):
+        return (f"{diag}: PDN_SMPS_HOST={name!r} names a REGULATOR that was "
+                f"skipped by its own error (REGULATOR on {name.strip()}, "
+                f"above) - fix that and this binds")
+    known = ("the board has no REGULATOR" if not regulators
+             else "REGULATORs here: " + _channel_choices(regulators))
+    return (f"{diag}: PDN_SMPS_HOST={name!r} does not match any "
+            f"REGULATOR designator ({known})")
+
+
 def _find_host_regulator(
     path: PathSpec,
     regulators: list[RegulatorSpec],
@@ -174,22 +219,45 @@ def _find_host_regulator(
     diag = path.label
 
     if path.smps_host:
-        host_u = path.smps_host.strip().upper()
-        candidates = [r for r in regulators if r.designator.upper() == host_u]
+        candidates = _named_hosts(path.smps_host, regulators)
         if not candidates:
             _append_error_once(
                 result,
-                f"{diag}: PDN_SMPS_HOST={path.smps_host!r} does not match any REGULATOR designator",
+                _no_host(diag, path.smps_host, regulators, result),
             )
             return None
         if len(candidates) > 1:
+            # A multi-rail controller: every rail is a channel of one part.
+            # The part's switch node picks the rail, as it does unnamed.
+            on_sw = [r for r in candidates
+                     if pad_nets & _regulator_sw_nets(r, proj, net_remap)]
+            if len(on_sw) == 1:
+                return on_sw[0]
             _append_error_once(
                 result,
                 f"{diag}: PDN_SMPS_HOST={path.smps_host!r} matches multiple "
-                f"REGULATOR channels - use a unique designator",
+                f"REGULATOR channels ({_channel_choices(candidates)}) and the "
+                f"part's switch node does not pick one - name the channel, "
+                f"e.g. PDN_SMPS_HOST={_channel_label(candidates[0].designator, candidates[0].channel_index)}",
             )
             return None
-        return candidates[0]
+        host = candidates[0]
+        # A named host must not pull in a part that sits on another
+        # regulator's switch node and not its own: its high-side leg would
+        # otherwise bind as an input bridge of the wrong stage.
+        if not pad_nets & _regulator_sw_nets(host, proj, net_remap):
+            elsewhere = [r for r in regulators if r is not host
+                         and pad_nets & _regulator_sw_nets(r, proj, net_remap)]
+            if elsewhere:
+                _append_error_once(
+                    result,
+                    f"{diag}: PDN_SMPS_HOST={path.smps_host!r} names "
+                    f"{_channel_choices([host])}, but the part sits on the "
+                    f"switch node of {_channel_choices(elsewhere)} - fix "
+                    f"PDN_SMPS_HOST or remove it",
+                )
+                return None
+        return host
 
     # Only a regulator that declares a switch stage can host a PATH part.
     # Without this, any second regulator hanging off the same input rail -
@@ -814,14 +882,13 @@ def _freewheel_host(
     cathode = _terminal_net_indices(fw.n, net_remap)
     pool = regulators
     if fw.smps_host:
-        host_u = fw.smps_host.strip().upper()
-        pool = [r for r in regulators if r.designator.upper() == host_u]
+        pool = _named_hosts(fw.smps_host, regulators)
         if not pool:
             _append_error_once(
                 result,
-                f"{diag}: PDN_SMPS_HOST={fw.smps_host!r} does not match any "
-                f"REGULATOR designator - the diode is left out and the "
-                f"regulator's switch pins carry the whole output current",
+                _no_host(diag, fw.smps_host, regulators, result) + " - the "
+                "diode is left out and the "
+                "regulator's switch pins carry the whole output current",
             )
             return None
     matches = [r for r in pool
@@ -830,7 +897,7 @@ def _freewheel_host(
         why = ("its cathode is not on the switch node (OUT_P) of "
                + (fw.smps_host or "any REGULATOR")) if not matches else (
             "its cathode is on the switch node of several REGULATOR "
-            "channels (" + ", ".join(m.designator for m in matches) + ")")
+            "channels (" + _channel_choices(matches) + ")")
         _append_error_once(
             result,
             f"{diag}: {why} - the diode is left out and the regulator's "

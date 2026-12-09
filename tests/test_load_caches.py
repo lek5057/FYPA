@@ -333,3 +333,18 @@ def test_build_problem_from_prebuilt_per_net_geometry(tmp_path, monkeypatch):
     stale = [dataclasses.replace(gl, conductance=gl.conductance * 2.0)
              for gl in cached]
     assert sig(build_problem(loaded, stale)[0]) == sig(reference[0])
+
+
+def test_design_info_cache_covers_every_parse_module():
+    """Editing any module the parse runs must invalidate design-info.pkl.
+    smps_stage.py was once missing, so a DrMOS binding fix kept showing the
+    old cached errors."""
+    from fypa import cli
+
+    covered = {p.resolve() for p in cli._DESIGN_TOOL_SOURCES}
+    pkg = Path(cli.__file__).resolve().parent
+    for sub in ("altium", "gerber", "kicad"):
+        for src in (pkg / sub).glob("*.py"):
+            assert src.resolve() in covered, src
+    for name in ("altium_geometry.py", "worst_case.py"):
+        assert (pkg / name).resolve() in covered, name

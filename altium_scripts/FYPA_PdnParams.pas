@@ -18,7 +18,7 @@
        The right-hand side lists the component's pins with their nets and
        every PDN parameter already on the part.
     4. Apply writes the channel, OK writes and closes.  Each Apply is one
-       undo step.
+       undo step per sheet it changes.
 
   What Apply does to the selected channel
     - writes PDN_ROLE (or PDN<n>_ROLE) plus every non-blank field
@@ -26,8 +26,16 @@
     - REMOVES every other parameter of that channel (blank fields, keys
       left over from a previous role or terminal mode, unknown keys).
       Parameters of other channels are never touched.
-    - applies to every part with the same designator on this sheet.
-      Parts of the same component placed on other sheets are NOT updated.
+    - applies to every part with the same designator on EVERY schematic
+      sheet of the focused project (multi-part components split across
+      sheets, e.g. U5A on one sheet and U5B on another).  Which sheets
+      hold the part comes from the LAST compile, so only those are opened;
+      compile first if you placed a sub-part on a new sheet since.  Sheets
+      that are not open are opened in the background; they are left
+      modified, so save them (File >> Save All).  A part with that
+      designator but a different library reference is skipped and reported.
+    - falls back to this sheet only when the sheet is not in the focused
+      project or the designator is unannotated (contains '?').
 
   Checks before writing (mirrors fypa/altium/annotations.py)
     Errors block the write:  missing required value, a value FYPA cannot
@@ -63,6 +71,8 @@ Var
     gLoading    : Boolean;
     gSIValue    : Double;          { output of ParseSI                           }
     gAdded, gChanged, gRemoved, gParts : Integer;
+    gSheets, gSkipped : Integer;   { sheets changed / same-designator parts skipped }
+    gPartSheets : TStringList;     { sheets holding gDesignator, from the pin scan }
 
 
 { =======================================================================
@@ -377,6 +387,36 @@ Begin
     FYPAParamForm.lbPins.Items.Add(Row + ' ' + NetName);
 End;
 
+{ True when a compiled pin's part designator belongs to gDesignator: the
+  designator itself, or it plus a sub-part suffix (U5A, U5B, U5:1, U5_2).
+  U50 is not U5: a bare digit straight after it is another designator. }
+Function PinOnDesignator(PartDes : String; UDes : String) : Boolean;
+Var
+    U, Rest : String;
+    I       : Integer;
+Begin
+    Result := False;
+    U := UpperCase(Trim(PartDes));
+    If U = UDes Then Begin Result := True; Exit; End;
+    If Copy(U, 1, Length(UDes)) <> UDes Then Exit;
+    Rest := Copy(U, Length(UDes) + 1, Length(U));
+    If (Copy(Rest, 1, 1) = ':') Or (Copy(Rest, 1, 1) = '_') Then
+    Begin Result := True; Exit; End;
+    For I := 1 To Length(Rest) Do
+        If Not ((Rest[I] >= 'A') And (Rest[I] <= 'Z')) Then Exit;
+    Result := True;
+End;
+
+{ A net reached through a sub-part pin: list the pin if new, and always
+  make sure its net is offered and accepted }
+Procedure AddNetPin(PinNum : String; PinName : String; NetName : String);
+Begin
+    If (PinNum <> '') And (gPinNums.IndexOf(PinNum) < 0) Then
+        AddPinRow(PinNum, PinName, NetName)
+    Else If (NetName <> '') And (NetName <> '?') And (gNets.IndexOf(NetName) < 0) Then
+        gNets.Add(NetName);
+End;
+
 { DoCompile = False reads whatever the last compile left behind - compiling
   a large project takes long enough to freeze Altium, so it only happens
   when the user presses the Compile button. }
@@ -392,11 +432,16 @@ Var
     PinIter   : ISch_Iterator;
     SchComp   : ISch_Component;
     SchPin    : ISch_Pin;
+    Net       : INet;
     D, J, K, I2 : Integer;
     UDes      : String;
+    PartDocs  : TList;
 Begin
     gPinNums.Clear;
     gNets.Clear;
+    gPartSheets.Clear;
+    FYPAParamForm.lbPins.Items.BeginUpdate;
+    Try
     FYPAParamForm.lbPins.Items.Clear;
     UDes := UpperCase(gDesignator);
 
@@ -407,6 +452,8 @@ Begin
     If Project <> Nil Then
     Begin
         If DoCompile Then Project.DM_Compile;
+        PartDocs := TList.Create;
+        Try
         For D := 0 To Project.DM_PhysicalDocumentCount - 1 Do
         Begin
             PhysDoc := Project.DM_PhysicalDocuments(D);
@@ -414,8 +461,13 @@ Begin
             For J := 0 To PhysDoc.DM_ComponentCount - 1 Do
             Begin
                 TempComp := PhysDoc.DM_Components(J);
-                If (UpperCase(TempComp.DM_LogicalDesignator) <> UDes) And
-                   (UpperCase(TempComp.DM_PhysicalDesignator) <> UDes) Then Continue;
+                { nested, not "And": one Altium call per component that matches
+                  on its logical designator (the usual case) }
+                If UpperCase(TempComp.DM_LogicalDesignator) <> UDes Then
+                    If UpperCase(TempComp.DM_PhysicalDesignator) <> UDes Then Continue;
+                If PartDocs.IndexOf(PhysDoc) < 0 Then PartDocs.Add(PhysDoc);
+                If gPartSheets.IndexOf(UpperCase(PhysDoc.DM_FullPath)) < 0 Then
+                    gPartSheets.Add(UpperCase(PhysDoc.DM_FullPath));
                 If TempComp.DM_SubPartCount <= 1 Then
                 Begin
                     For K := 0 To TempComp.DM_PinCount - 1 Do
@@ -440,10 +492,41 @@ Begin
                 End;
             End;
         End;
+
+        { Second pass, net by net: every pin of this designator on the sheets
+          that hold it, sub-part pins included.  The component records above
+          can miss the pins of a sub-part, which made a net reached only
+          through that sub-part look foreign ("not on any pin"). }
+        For D := 0 To PartDocs.Count - 1 Do
+        Begin
+            PhysDoc := PartDocs.Items[D];
+            For J := 0 To PhysDoc.DM_NetCount - 1 Do
+            Begin
+                Net := PhysDoc.DM_Nets(J);
+                For K := 0 To Net.DM_PinCount - 1 Do
+                Begin
+                    TempPin := Net.DM_Pins(K);
+                    If PinOnDesignator(TempPin.DM_LogicalPartDesignator, UDes) Then
+                        AddNetPin(TempPin.DM_PinNumber, TempPin.DM_PinName,
+                                  TempPin.DM_FlattenedNetName)
+                    Else If PinOnDesignator(TempPin.DM_PhysicalPartDesignator, UDes) Then
+                        AddNetPin(TempPin.DM_PinNumber, TempPin.DM_PinName,
+                                  TempPin.DM_FlattenedNetName);
+                End;
+            End;
+        End;
+        Finally
+            PartDocs.Free;
+        End;
     End;
     gNetsKnown := gNets.Count > 0;
 
-    { --- fallback / top-up: symbol pins on this sheet, no nets --- }
+    { --- fallback: symbol pins on this sheet, no nets - only when the compile
+      gave no pins.  Every placed sub-part carries ALL the component's pins
+      (it just draws its own), so on a big multi-part part this pass read
+      6 000+ pins to add nothing new. }
+    If gPinNums.Count = 0 Then
+    Begin
     CompIter := gSch.SchIterator_Create;
     CompIter.AddFilter_ObjectSet(MkSet(eSchComponent));
     Try
@@ -470,6 +553,10 @@ Begin
     Finally
         gSch.SchIterator_Destroy(CompIter);
     End;
+    End;
+    Finally
+        FYPAParamForm.lbPins.Items.EndUpdate;
+    End;
 
     If Not gNetsKnown Then
     Begin
@@ -482,6 +569,17 @@ Begin
         FYPAParamForm.gbPins.Caption := 'Component pins   (pin / name / net)';
 End;
 
+{ A part's own parameters only.  Altium's default walk also goes into every
+  pin and child object: ~2 000 objects per part instead of ~60, which made
+  Apply take 23 s on 24 parts (0.4 s with this). }
+Procedure FirstLevelOnly(Iter : ISch_Iterator);
+Begin
+    Try
+        Iter.SetState_IterationDepth(eIterateFirstLevel);
+    Except
+    End;
+End;
+
 Procedure RefreshExisting(Dummy : Integer);
 Var
     Iter  : ISch_Iterator;
@@ -492,6 +590,7 @@ Begin
     Memo.Lines.Clear;
     Iter := gComp.SchIterator_Create;
     Iter.AddFilter_ObjectSet(MkSet(eParameter));
+    FirstLevelOnly(Iter);
     Try
         Param := Iter.FirstSchObject;
         While Param <> Nil Do
@@ -523,6 +622,7 @@ Begin
         Found.Sorted := True;
         Iter := gComp.SchIterator_Create;
         Iter.AddFilter_ObjectSet(MkSet(eParameter));
+        FirstLevelOnly(Iter);
         Try
             Param := Iter.FirstSchObject;
             While Param <> Nil Do
@@ -820,7 +920,7 @@ Begin
     Begin
         AddHeader('Value');
         AddField('R',         'Resistance', 'VALUE', True,  'e.g. 10m (Rds_on)', '');
-        AddField('SMPS_HOST', 'SMPS host',  'DES',   False, 'controller, e.g. U3', '');
+        AddField('SMPS_HOST', 'SMPS host',  'DES',   False, 'controller, e.g. U3 (rail 2: U3#2)', '');
         AddTerminalsTwoNet(0);
     End
     Else If Role = 'POWERSTAGE' Then
@@ -828,7 +928,7 @@ Begin
         AddHeader('Value');
         AddField('HS_R',      'High-side R', 'VALUE', True,  'e.g. 1m2 (HS Rds_on)', '');
         AddField('LS_R',      'Low-side R',  'VALUE', True,  'e.g. 0m6 (LS Rds_on)', '');
-        AddField('SMPS_HOST', 'SMPS host',   'DES',   False, 'controller, e.g. U3', '');
+        AddField('SMPS_HOST', 'SMPS host',   'DES',   False, 'controller, e.g. U3 (rail 2: U3#2)', '');
         AddHeader('Terminals');
         AddField('VIN_NET',   'VIN net',   'NET',  False, 'stage input (HS drain)', '');
         AddField('SW_NET',    'SW net',    'NET',  False, 'switch node / phase', '');
@@ -893,6 +993,7 @@ Begin
     PartRole := '';
     Iter := gComp.SchIterator_Create;
     Iter.AddFilter_ObjectSet(MkSet(eParameter));
+    FirstLevelOnly(Iter);
     Try
         Param := Iter.FirstSchObject;
         While Param <> Nil Do
@@ -1150,38 +1251,22 @@ End;
   Writing parameters
   ======================================================================= }
 
-{ Find the next parameter of channel Idx that must go: its suffix is not in
-  Names, or it is a second copy of one that is. }
-Function FindRemovable(Comp : ISch_Component; Idx : String; Names : TStringList) : ISch_Parameter;
-Var
-    Iter  : ISch_Iterator;
-    Param : ISch_Parameter;
-    Seen  : TStringList;
-    Sfx   : String;
+{ Undo / redraw notification for one write }
+Procedure Robot(Src : Integer; Msg : Integer; Data : Integer);
 Begin
-    Result := Nil;
-    Seen := TStringList.Create;
-    Iter := Comp.SchIterator_Create;
-    Iter.AddFilter_ObjectSet(MkSet(eParameter));
+    SchServer.RobotManager.SendMessage(Src, c_BroadCast, Msg, Data);
+End;
+
+{ True when Param sits on Comp - a guard so a part walk can never edit
+  another part's PDN_* keys. }
+Function OwnedBy(Param : ISch_Parameter; Comp : ISch_Component) : Boolean;
+Begin
+    Result := True;
     Try
-        Param := Iter.FirstSchObject;
-        While Param <> Nil Do
-        Begin
-            If ParamChannel(Param.Name) = Idx Then
-            Begin
-                Sfx := ParamSuffix(Param.Name);
-                If (Names.IndexOf(Sfx) < 0) Or (Seen.IndexOf(Sfx) >= 0) Then
-                Begin
-                    Result := Param;
-                    Break;
-                End;
-                Seen.Add(Sfx);
-            End;
-            Param := Iter.NextSchObject;
-        End;
-    Finally
-        Comp.SchIterator_Destroy(Iter);
-        Seen.Free;
+        If Param.Container <> Nil Then
+            Result := Param.Container.I_ObjectAddress = Comp.I_ObjectAddress;
+    Except
+        Result := True;   { no Container on this Altium: keep the old behaviour }
     End;
 End;
 
@@ -1190,58 +1275,72 @@ Procedure ApplyToPart(Comp : ISch_Component; Idx : String; Names : TStringList;
 Var
     Iter   : ISch_Iterator;
     Param  : ISch_Parameter;
+    Mine   : TList;        { this channel's parameters, from ONE scan }
+    Remove : TList;
     Done   : TStringList;
-    Prefix, Sfx : String;
+    Prefix, Sfx, PName : String;
     I, J, NewCount : Integer;
 Begin
     Prefix := ChanPrefix(Idx);
-    Done := TStringList.Create;
+    Mine   := TList.Create;
+    Remove := TList.Create;
+    Done   := TStringList.Create;
     Try
-        { 1. update the first copy of each key that stays }
+        { 1. one pass over the part's parameters - walking a part is the slow
+             step in Altium, so it is done once and the rest works on Mine }
         Iter := Comp.SchIterator_Create;
         Iter.AddFilter_ObjectSet(MkSet(eParameter));
+        FirstLevelOnly(Iter);
         Try
             Param := Iter.FirstSchObject;
             While Param <> Nil Do
             Begin
-                If ParamChannel(Param.Name) = Idx Then
-                Begin
-                    Sfx := ParamSuffix(Param.Name);
-                    J := Names.IndexOf(Sfx);
-                    If (J >= 0) And (Done.IndexOf(Sfx) < 0) Then
-                    Begin
-                        Done.Add(Sfx);
-                        If (Param.Text <> Vals[J]) Or (Param.Name <> Prefix + Sfx) Then
-                        Begin
-                            SchServer.RobotManager.SendMessage(Param.I_ObjectAddress, c_BroadCast,
-                                SCHM_BeginModify, c_NoEventData);
-                            Param.Name     := Prefix + Sfx;
-                            Param.Text     := Vals[J];
-                            Param.IsHidden := Not Visible;
-                            SchServer.RobotManager.SendMessage(Param.I_ObjectAddress, c_BroadCast,
-                                SCHM_EndModify, c_NoEventData);
-                            Inc(gChanged);
-                        End;
-                    End;
-                End;
+                { cheapest test first: read the name once, skip non-PDN keys
+                  before any string parsing (the script interpreter is slow) }
+                PName := Param.Name;
+                If (Length(PName) > 3) And (UpperCase(Copy(PName, 1, 3)) = 'PDN') Then
+                    If ParamChannel(PName) = Idx Then
+                        If OwnedBy(Param, Comp) Then Mine.Add(Param);
                 Param := Iter.NextSchObject;
             End;
         Finally
             Comp.SchIterator_Destroy(Iter);
         End;
 
-        { 2. remove the rest of the channel, one at a time, outside any iterator }
-        Param := FindRemovable(Comp, Idx, Names);
-        While Param <> Nil Do
+        { 2. update the first copy of each key that stays; the rest of the
+             channel (blank fields, old role's keys, duplicates) goes }
+        For I := 0 To Mine.Count - 1 Do
         Begin
-            Comp.RemoveSchObject(Param);
-            SchServer.RobotManager.SendMessage(Comp.I_ObjectAddress, c_BroadCast,
-                SCHM_PrimitiveRegistration, Param.I_ObjectAddress);
-            Inc(gRemoved);
-            Param := FindRemovable(Comp, Idx, Names);
+            Param := Mine.Items[I];
+            Sfx := ParamSuffix(Param.Name);
+            J := Names.IndexOf(Sfx);
+            If (J >= 0) And (Done.IndexOf(Sfx) < 0) Then
+            Begin
+                Done.Add(Sfx);
+                If (Param.Text <> Vals[J]) Or (Param.Name <> Prefix + Sfx) Then
+                Begin
+                    Robot(Param.I_ObjectAddress, SCHM_BeginModify, c_NoEventData);
+                    Param.Name     := Prefix + Sfx;
+                    Param.Text     := Vals[J];
+                    Param.IsHidden := Not Visible;
+                    Robot(Param.I_ObjectAddress, SCHM_EndModify, c_NoEventData);
+                    Inc(gChanged);
+                End;
+            End
+            Else
+                Remove.Add(Param);
         End;
 
-        { 3. add keys the part did not have }
+        { 3. remove - after the scan, so no iterator is live }
+        For I := 0 To Remove.Count - 1 Do
+        Begin
+            Param := Remove.Items[I];
+            Comp.RemoveSchObject(Param);
+            Robot(Comp.I_ObjectAddress, SCHM_PrimitiveRegistration, Param.I_ObjectAddress);
+            Inc(gRemoved);
+        End;
+
+        { 4. add keys the part did not have }
         NewCount := 0;
         For I := 0 To Names.Count - 1 Do
         Begin
@@ -1255,43 +1354,53 @@ Begin
             Param.Location := Point(Comp.Location.X,
                                     Comp.Location.Y - MilsToCoord(100 * NewCount));
             Comp.AddSchObject(Param);
-            SchServer.RobotManager.SendMessage(Comp.I_ObjectAddress, c_BroadCast,
-                SCHM_PrimitiveRegistration, Param.I_ObjectAddress);
+            Robot(Comp.I_ObjectAddress, SCHM_PrimitiveRegistration, Param.I_ObjectAddress);
             Inc(gAdded);
         End;
     Finally
+        Mine.Free;
+        Remove.Free;
         Done.Free;
     End;
 End;
 
-Procedure ApplyToDocument(Idx : String; Names : TStringList; Vals : TStringList;
-                          Visible : Boolean);
+{ Apply to every part of gDesignator on one sheet; returns how many parts }
+Function ApplyToSheet(Sch : ISch_Document; Idx : String; Names : TStringList;
+                      Vals : TStringList; Visible : Boolean) : Integer;
 Var
     Iter  : ISch_Iterator;
     Comp  : ISch_Component;
     Parts : TList;
     I     : Integer;
 Begin
-    gAdded := 0; gChanged := 0; gRemoved := 0; gParts := 0;
-
+    Result := 0;
     { collect first - parts are modified outside the sheet iterator }
     Parts := TList.Create;
     Try
-        Iter := gSch.SchIterator_Create;
+        Iter := Sch.SchIterator_Create;
         Iter.AddFilter_ObjectSet(MkSet(eSchComponent));
         Try
             Comp := Iter.FirstSchObject;
             While Comp <> Nil Do
             Begin
                 If UpperCase(Comp.Designator.Text) = UpperCase(gDesignator) Then
-                    Parts.Add(Comp);
+                Begin
+                    { same designator but another symbol: an annotation clash,
+                      not a part of this component - leave it alone }
+                    If UpperCase(Comp.LibReference) = UpperCase(gComp.LibReference) Then
+                        Parts.Add(Comp)
+                    Else
+                        Inc(gSkipped);
+                End;
                 Comp := Iter.NextSchObject;
             End;
         Finally
-            gSch.SchIterator_Destroy(Iter);
+            Sch.SchIterator_Destroy(Iter);
         End;
 
-        SchServer.ProcessControl.PreProcess(gSch, '');
+        If Parts.Count = 0 Then Exit;
+
+        SchServer.ProcessControl.PreProcess(Sch, '');
         Try
             For I := 0 To Parts.Count - 1 Do
             Begin
@@ -1299,12 +1408,112 @@ Begin
                 Inc(gParts);
             End;
         Finally
-            SchServer.ProcessControl.PostProcess(gSch, '');
+            SchServer.ProcessControl.PostProcess(Sch, '');
         End;
+        Result := Parts.Count;
     Finally
         Parts.Free;
     End;
-    gSch.GraphicallyInvalidate;
+    Sch.GraphicallyInvalidate;
+End;
+
+{ Mark a sheet modified so Save All picks it up (it may be open in the
+  background only) }
+Procedure MarkModified(Path : String);
+Var
+    ServerDoc : IServerDocument;
+Begin
+    ServerDoc := Client.GetDocumentByPath(Path);
+    If ServerDoc <> Nil Then ServerDoc.Modified := True;
+End;
+
+{ The focused project's sheets that hold gDesignator, full paths.  Which
+  sheets hold it was found when the dialog opened (or on the last "Compile
+  project & refresh nets"), from the last compile - so Apply neither scans
+  every component again nor opens sheets without the part.  The current
+  sheet is always included.  Empty when gSch is not in the focused project
+  (then only gSch is updated).  A sub-part placed on another sheet since
+  the last compile is missed until you compile. }
+Procedure ProjectSheets(Paths : TStringList);
+Var
+    Workspace : IWorkspace;
+    Project   : IProject;
+    Doc       : IDocument;
+    D         : Integer;
+    HasOwn    : Boolean;
+    UPath     : String;
+Begin
+    Paths.Clear;
+    Workspace := GetWorkspace;
+    If Workspace = Nil Then Exit;
+    Project := Workspace.DM_FocusedProject;
+    If Project = Nil Then Exit;
+    HasOwn := False;
+    For D := 0 To Project.DM_LogicalDocumentCount - 1 Do
+    Begin
+        Doc := Project.DM_LogicalDocuments(D);
+        If UpperCase(Doc.DM_DocumentKind) <> 'SCH' Then Continue;
+        UPath := UpperCase(Doc.DM_FullPath);
+        If UPath = UpperCase(gSch.DocumentName) Then
+        Begin
+            HasOwn := True;
+            Paths.Add(Doc.DM_FullPath);
+        End
+        Else If gPartSheets.IndexOf(UPath) >= 0 Then
+            Paths.Add(Doc.DM_FullPath);
+    End;
+    If Not HasOwn Then Paths.Clear;
+End;
+
+Procedure ApplyToDocument(Idx : String; Names : TStringList; Vals : TStringList;
+                          Visible : Boolean);
+Var
+    Paths : TStringList;
+    Sch   : ISch_Document;
+    I     : Integer;
+Begin
+    gAdded := 0; gChanged := 0; gRemoved := 0; gParts := 0;
+    gSheets := 0; gSkipped := 0;
+
+    Paths := TStringList.Create;
+    Try
+        { an unannotated designator (U?) is shared by unrelated parts }
+        If Pos('?', gDesignator) = 0 Then ProjectSheets(Paths);
+
+        If Paths.Count = 0 Then
+        Begin
+            If ApplyToSheet(gSch, Idx, Names, Vals, Visible) > 0 Then
+            Begin
+                Inc(gSheets);
+                MarkModified(gSch.DocumentName);
+            End;
+            Exit;
+        End;
+
+        For I := 0 To Paths.Count - 1 Do
+        Begin
+            If UpperCase(Paths[I]) = UpperCase(gSch.DocumentName) Then
+                Sch := gSch
+            Else
+            Begin
+                Sch := SchServer.GetSchDocumentByPath(Paths[I]);
+                If Sch = Nil Then
+                Begin
+                    { not open: load it in the background, no new tab }
+                    Client.OpenDocument('SCH', Paths[I]);
+                    Sch := SchServer.GetSchDocumentByPath(Paths[I]);
+                End;
+            End;
+            If Sch = Nil Then Continue;
+            If ApplyToSheet(Sch, Idx, Names, Vals, Visible) > 0 Then
+            Begin
+                Inc(gSheets);
+                MarkModified(Paths[I]);
+            End;
+        End;
+    Finally
+        Paths.Free;
+    End;
 End;
 
 Function DoApply(Dummy : Integer) : Boolean;
@@ -1312,6 +1521,7 @@ Var
     Names, Vals, Errs, Warns : TStringList;
     Idx, Role, Msg : String;
     I : Integer;
+    TApply : Double;
 Begin
     Result := False;
     Names := TStringList.Create;
@@ -1348,11 +1558,31 @@ Begin
         If Msg <> '' Then
             If Not ConfirmNoYes(Msg) Then Exit;
 
+        TApply := Now;
         ApplyToDocument(Idx, Names, Vals, FYPAParamForm.chkVisible.Checked);
+        TApply := (Now - TApply) * 86400;   { seconds }
 
-        FYPAParamForm.lblStatus.Caption := gDesignator + '  ' + ChanPrefix(Idx) + '*:  ' +
-            IntToStr(gAdded) + ' added, ' + IntToStr(gChanged) + ' changed, ' +
-            IntToStr(gRemoved) + ' removed   (' + IntToStr(gParts) + ' part(s) on this sheet)';
+        { short line - the label is ~80 characters wide; the counts in words
+          go in its tooltip and, when other sheets changed, in a message }
+        FYPAParamForm.lblStatus.Caption := gDesignator + ' ' + ChanPrefix(Idx) + '*: +' +
+            IntToStr(gAdded) + ' ~' + IntToStr(gChanged) + ' -' + IntToStr(gRemoved) +
+            ', ' + IntToStr(gParts) + ' part(s) / ' + IntToStr(gSheets) + ' sheet(s), ' +
+            FormatFloat('0.0', TApply) + ' s';
+        If gSkipped > 0 Then
+            FYPAParamForm.lblStatus.Caption := FYPAParamForm.lblStatus.Caption +
+                ', ' + IntToStr(gSkipped) + ' skipped';
+
+        Msg := IntToStr(gAdded) + ' added, ' + IntToStr(gChanged) + ' changed, ' +
+            IntToStr(gRemoved) + ' removed on ' + IntToStr(gParts) + ' part(s), ' +
+            IntToStr(gSheets) + ' sheet(s) in ' + FormatFloat('0.0', TApply) + ' s.';
+        If gSkipped > 0 Then
+            Msg := Msg + #13#10 + IntToStr(gSkipped) + ' other part(s) named ' +
+                gDesignator + ' skipped (different library symbol).';
+        FYPAParamForm.lblStatus.Hint     := Msg;
+        FYPAParamForm.lblStatus.ShowHint := True;
+        If (gSheets > 1) Or (gSkipped > 0) Then
+            ShowMessage(gDesignator + ' updated.' + #13#10 + #13#10 + Msg + #13#10 + #13#10 +
+                'Save the changed sheets with File >> Save All.');
 
         RefreshExisting(0);
         FillChannels(Idx);
@@ -1468,6 +1698,7 @@ Begin
 
     gPinNums    := TStringList.Create;
     gNets       := TStringList.Create;
+    gPartSheets := TStringList.Create;
     gChanIdx    := TStringList.Create;
     gFieldKeys  := TStringList.Create;
     gFieldKinds := TStringList.Create;
@@ -1476,6 +1707,7 @@ Begin
     gValCache   := TStringList.Create;
     Try
         gNets.Sorted := True;
+        gPinNums.Sorted := True;   { thousands of IndexOf calls on a big part }
         gLoading := True;
 
         GatherPinsAndNets(False);
@@ -1508,6 +1740,7 @@ Begin
         ClearFields(0);
         gPinNums.Free;
         gNets.Free;
+        gPartSheets.Free;
         gChanIdx.Free;
         gFieldKeys.Free;
         gFieldKinds.Free;

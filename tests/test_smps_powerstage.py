@@ -744,3 +744,121 @@ def test_fold_leaves_metadata_without_a_stage_alone():
                           "terminals": {}}],
           "net_canonical": {}, "annotation_errors": []}
     assert fold_external_stages(md) is md
+
+
+# ---------------------------------------------------------------------------
+# One controller, two output rails (PDN1_ / PDN2_), one DrMOS per rail
+# ---------------------------------------------------------------------------
+
+# Nets: 0=GND 1=VIN 2=SW1 3=V1 4=SW2 5=V2 6=VCC
+_DR_NETS = tuple(RawNet(n) for n in ("GND", "VIN", "SW1", "V1", "SW2", "V2", "VCC"))
+_D_GND, _D_VIN, _D_SW1, _D_V1, _D_SW2, _D_V2, _D_VCC = range(7)
+
+
+def _rail(i: int, volts: str, sw: str, out: str) -> dict:
+    return {f"PDN{i}_ROLE": "REGULATOR", f"PDN{i}_REGULATOR_TYPE": "SMPS",
+            f"PDN{i}_REGULATOR_EFFICIENCY": "0.9", f"PDN{i}_V": volts,
+            f"PDN{i}_SMPS_TOPOLOGY": "BUCK",
+            f"PDN{i}_IN_P_NET": "VIN", f"PDN{i}_IN_N_NET": "GND",
+            f"PDN{i}_OUT_P_NET": out, f"PDN{i}_OUT_N_NET": "GND",
+            f"PDN{i}_SW1_NET": sw}
+
+
+def _dual_rail_buck(q1_host: str | None = None, q2_host: str | None = None,
+                    *, pinned: bool = True, u1_extra: dict | None = None):
+    """U1 runs two bucks: rail 1 (Q1, L1, SW1 -> V1 1.2 V) and rail 2
+    (Q2, L2, SW2 -> V2 3.3 V). ``pinned=False``: U1 has no pin on V1 / V2."""
+    def drmos(sw: str, host: str | None) -> dict:
+        return _drmos_params(PDN_SW_NET=sw, PDN_SMPS_HOST=host)
+
+    sch = (
+        _sch("J1", {"PDN_ROLE": "SOURCE", "PDN_V": "12",
+                    "PDN_P_NET": "VIN", "PDN_N_NET": "GND"}, ("1", "2")),
+        _sch("U1", {**_rail(1, "1.2", "SW1", "V1"), **_rail(2, "3.3", "SW2", "V2"),
+                    **(u1_extra or {})},
+             tuple(str(i) for i in range(1, 7))),
+        _sch("Q1", drmos("SW1", q1_host), ("1", "2", "3")),
+        _sch("Q2", drmos("SW2", q2_host), ("1", "2", "3")),
+        _sch("L1", {"PDN_ROLE": "PATH", "PDN_R": "0.25m"}, ("1", "2")),
+        _sch("L2", {"PDN_ROLE": "PATH", "PDN_R": "0.25m"}, ("1", "2")),
+        _sch("LD1", {"PDN_ROLE": "SINK", "PDN_I": "10A",
+                     "PDN_P_NET": "V1", "PDN_N_NET": "GND"}, ("1", "2")),
+        _sch("LD2", {"PDN_ROLE": "SINK", "PDN_I": "5A",
+                     "PDN_P_NET": "V2", "PDN_N_NET": "GND"}, ("1", "2")),
+    )
+    names = ["J1", "U1", "Q1", "Q2", "L1", "L2", "LD1", "LD2"]
+    pcb = tuple(_pcb(d, i) for i, d in enumerate(names))
+    u1 = ((_D_VIN, _D_GND, _D_V1, _D_V2, _D_SW1, _D_SW2) if pinned
+          else (_D_VIN, _D_GND, _D_VCC, _D_VCC, _D_SW1, _D_SW2))
+    pads = (
+        _pad(0, "1", _D_VIN), _pad(0, "2", _D_GND),
+        *(_pad(1, str(i), net) for i, net in enumerate(u1, start=1)),
+        _pad(2, "1", _D_VIN), _pad(2, "2", _D_SW1), _pad(2, "3", _D_GND),
+        _pad(3, "1", _D_VIN), _pad(3, "2", _D_SW2), _pad(3, "3", _D_GND),
+        _pad(4, "1", _D_SW1), _pad(4, "2", _D_V1),
+        _pad(5, "1", _D_SW2), _pad(5, "2", _D_V2),
+        _pad(6, "1", _D_V1), _pad(6, "2", _D_GND),
+        _pad(7, "1", _D_V2), _pad(7, "2", _D_GND),
+    )
+    return _minimal_proj(nets=_DR_NETS, sch_components=sch,
+                         pcb_components=pcb, pads=pads)
+
+
+def _stages_by_rail(result) -> dict[int | None, tuple[str, ...]]:
+    return {d.channel_index: tuple(d.stage_parts) for d in result.directives
+            if isinstance(d, RegulatorSpec)}
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+@pytest.mark.parametrize("q1_host, q2_host", [
+    (None, None),          # bound by switch node
+    ("U1", "U1"),          # the part names every rail; the switch node picks
+    ("U1#1", "U1#2"),      # the channel named outright
+    ("u1#1", " U1#2 "),    # case and spaces as typed in Altium
+])
+def test_dual_rail_controller_binds_each_drmos_to_its_rail(
+        q1_host, q2_host, pinned):
+    result = parse_annotations(_dual_rail_buck(q1_host, q2_host, pinned=pinned),
+                               enabled_layers=[1])
+    assert result.ok, result.errors
+    assert _stages_by_rail(result) == {1: ("Q1", "L1"), 2: ("Q2", "L2")}
+
+
+def test_dual_rail_host_naming_the_wrong_rail_is_an_error():
+    """Q1 sits on SW1 (rail 1) but names rail 2: refuse, never bind it to a
+    switch node that is not its own."""
+    result = parse_annotations(_dual_rail_buck("U1#2", None), enabled_layers=[1])
+    assert not result.ok
+    assert any("Q1" in e for e in result.errors), result.errors
+    assert "Q1" not in _stages_by_rail(result).get(2, ())
+
+
+def test_dual_rail_host_naming_a_missing_channel_is_an_error():
+    result = parse_annotations(_dual_rail_buck("U1#3", None), enabled_layers=[1])
+    assert any("PDN_SMPS_HOST='U1#3' does not match any REGULATOR" in e
+               for e in result.errors), result.errors
+
+
+def test_host_rail_skipped_by_its_own_error_says_so():
+    """Rail 1 fails its own parse (sense part not on V1). Q1 names U1#1
+    correctly, so its error points at rail 1's error, not at the name."""
+    result = parse_annotations(
+        _dual_rail_buck("U1#1", "U1#2", u1_extra={"PDN1_SENSE_DES": "LD2"}),
+        enabled_layers=[1])
+    assert any(e.startswith("REGULATOR on U1#1") for e in result.errors)
+    q1 = [e for e in result.errors if "PDN_SMPS_HOST='U1#1'" in e]
+    assert q1 and all("skipped by its own error" in e for e in q1), q1
+    assert not any("does not match" in e for e in q1)
+    assert _stages_by_rail(result) == {2: ("Q2", "L2")}
+
+
+def test_dual_rail_stages_stay_apart_on_the_map():
+    md = _stage_metadata(_dual_rail_buck())
+    ports = _map_ports(md)
+    assert ports["U1.OUT_P1"] == "V1"
+    assert ports["U1.OUT_P2"] == "V2"
+    assert not any(net.startswith("SW") for net in ports.values())
+    phases = {d["channel_index"]: d["external_stage"]["phases"]
+              for d in md["directives"] if d["role"] == "REGULATOR"}
+    assert phases == {1: [{"sw_net": "SW1", "parts": ["Q1", "L1"]}],
+                      2: [{"sw_net": "SW2", "parts": ["Q2", "L2"]}]}

@@ -360,6 +360,13 @@ ordinary resistive bridge. Host binding is automatic when the part's
 non-GND pads hit exactly one REGULATOR's stage nets. Set `PDN_SMPS_HOST`
 only if that match is ambiguous.
 
+A controller that runs several rails carries one indexed REGULATOR channel
+per rail (`PDN1_*`, `PDN2_*`, ...). Each stage part binds to the rail whose
+`PDN_SW1_NET` its pads touch, so no `PDN_SMPS_HOST` is needed. If you set
+one, `PDN_SMPS_HOST=U1` still lets the switch node pick the rail, and
+`PDN_SMPS_HOST=U1#2` names channel 2 outright. A part that names a rail but
+sits on another rail's switch node is refused with an error.
+
 Example - buck-boost controller with external FETs (generic nets):
 
 ```text
@@ -415,7 +422,7 @@ FET and driver in a single package with three power terminals: VIN, SW
 | `PDN_LS_R` | Low-side RDSon (PGND -> SW) |
 | `PDN_VIN_NET` / `PDN_SW_NET` / `PDN_PGND_NET` | The three power terminals - all required |
 | `PDN_VIN_PINS` / `PDN_SW_PINS` / `PDN_PGND_PINS` | Optional pad allowlists per terminal |
-| `PDN_SMPS_HOST` | Optional - only when the host match is ambiguous |
+| `PDN_SMPS_HOST` | Optional - only when the host match is ambiguous. `U1` or, for one rail of a multi-rail controller, `U1#2` |
 
 FYPA splits the part into a high-side leg (a resistive bridge VIN -> SW, like
 a discrete HS FET) and a low-side leg (the averaged `(1 - G) * I` current
@@ -511,6 +518,8 @@ L1..L3:  PDN_ROLE = PATH             PDN_R = <DCR>   (SW_x -> VCORE)
 | Output voltage in the solve is not `PDN_V`                          | A SINK on the output rail has its `PDN_P_NET` mis-spelled, so the rail has no closed loop and the solver falls back to a degenerate result. | Check spelling against the PCB netlist (see [1.5](01-sources-and-sinks.md#15-pre-import-checks)). |
 | `PATH stage with SW1/SW2 needs exactly one inductor`                | No unique SW1↔SW2 inductor PATH, or SW2 aliased so L looked like HS_OUT.   | Annotate L as `PATH` with pads on SW1 and SW2; fix stage nets.               |
 | `PATH … matches multiple regulators; set PDN_SMPS_HOST`           | Pad nets hit more than one stage.                                           | Set `PDN_SMPS_HOST` to the controller designator.                            |
+| `PDN_SMPS_HOST='U1' matches multiple REGULATOR channels (U1#1, U1#2) ...` | U1 runs several rails and the part's switch node does not pick one. | Name the channel: `PDN_SMPS_HOST=U1#2`.                                      |
+| `PDN_SMPS_HOST='U1#2' names U1#2, but the part sits on the switch node of U1#1` | The part is on another rail's switch node. | Fix `PDN_SMPS_HOST`, or remove it and let the switch node bind the part. |
 | `POWERSTAGE on Q1 (LS): PDN_PGND_NET is not the ground ...`          | The DrMOS's PGND net is not the controller's `IN_N` / `OUT_N` net, or its SW net is not a listed switch node. | Point `PDN_PGND_NET` at the controller's ground net; check `PDN_SW_NET` against `PDN_SW1_NET`. |
 | `POWERSTAGE ... only supported on a BUCK host`                       | The DrMOS is bound to a BOOST / BUCKBOOST controller.                       | Annotate the FETs as separate `PATH` parts instead.                          |
 | `REGULATOR on U1: phase SW_B has no inductor`                      | A switch node listed in `PDN_SW1_NET` has no `PATH` part to `OUT_P`.         | Annotate that phase's inductor as `PATH`, or remove the net from the list.   |

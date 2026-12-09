@@ -4016,6 +4016,7 @@ def _resolve_remote_sense(
     result: AnnotationResult,
     net_remap: dict[int, int] | None = None,
     schdoc_name: str | None = None,
+    own_params: dict[str, str] | None = None,
 ) -> tuple[TerminalSpec | None, TerminalSpec | None] | None:
     """Remote-sense terminals of a SOURCE or REGULATOR output.
 
@@ -4025,6 +4026,12 @@ def _resolve_remote_sense(
     for the − sense. Either may be omitted: that side senses locally, at the
     output pins themselves. A single-net SOURCE has no copper N terminal, so
     it can only sense +.
+
+    ``own_params`` is the part's parameters before template inheritance:
+    with it, a failure of an indexed channel says which sense parameters it
+    took from the unindexed ``PDN_SENSE_*`` - sense pins belong to one rail,
+    so a multi-rail part that sets them on the unindexed rail breaks every
+    other rail.
 
     Returns ``(sense_p, sense_n)`` (either ``None`` = local), or ``None``
     when a sense parameter is set but cannot be resolved (error recorded)."""
@@ -4061,6 +4068,18 @@ def _resolve_remote_sense(
         for err in errs:
             _append_error_once(result, err)
         if spec is None or spec.is_empty:
+            if idx is not None and own_params is not None:
+                taken = [
+                    _channel_key(k, None) for k in (des_key, pins_key)
+                    if _ci_get(own_params, _channel_key(k, idx)) is None
+                    and _ci_get(own_params, _channel_key(k, None)) is not None
+                ]
+                if taken:
+                    _append_error_once(
+                        result, f"{role_diag} {side}sense: "
+                        f"{' and '.join(taken)} came from the unindexed "
+                        f"rail - set {pins_k} (and {des_k}) for this rail, "
+                        f"or move the unindexed rail to its own PDNn_*")
             return None
         out.append(spec)
     return out[0], out[1]
@@ -4531,7 +4550,8 @@ def _parse_source(comp, proj, enabled_layers, result,
                     continue
                 sense = _resolve_remote_sense(
                     proj, params, idx, p, None, enabled_layers, inst_diag,
-                    result, net_remap=net_remap, schdoc_name=comp.schdoc_name)
+                    result, net_remap=net_remap, schdoc_name=comp.schdoc_name,
+                    own_params=comp.parameters)
                 if sense is None:
                     continue
                 specs.append(SourceSpec(
@@ -4560,7 +4580,8 @@ def _parse_source(comp, proj, enabled_layers, result,
             sense = _resolve_remote_sense(
                 proj, params, idx, pair[0], pair[1], enabled_layers,
                 inst_diag, result, net_remap=net_remap,
-                schdoc_name=comp.schdoc_name)
+                schdoc_name=comp.schdoc_name,
+                own_params=comp.parameters)
             if sense is None:
                 continue
             specs.append(SourceSpec(
@@ -5825,7 +5846,8 @@ def _parse_regulator(comp, proj, enabled_layers, result,
             sense = _resolve_remote_sense(
                 proj, params, idx, out[0], out[1], enabled_layers,
                 f"{inst_diag} OUT", result, net_remap=net_remap,
-                schdoc_name=comp.schdoc_name)
+                schdoc_name=comp.schdoc_name,
+                own_params=comp.parameters)
             if sense is None:
                 continue
             # SMPS_TOPOLOGY and switch-node net names (annotation-level only;

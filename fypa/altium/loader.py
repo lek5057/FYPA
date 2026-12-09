@@ -5503,6 +5503,37 @@ def _split_prebuilt_per_net_layers(
     return active, done
 
 
+def regulator_series_input_nets(directives, nets) -> list[tuple[str, str]]:
+    """``(regulator designator, net)`` for each REGULATOR IN_P pin on a net
+    that a SERIES part also touches (the input-current warning in
+    :func:`build_problem`).
+
+    The regulator's own stage parts don't count: on an external-FET stage
+    IN_P sits on the switch node by design (the cut is the inductor), fed
+    from VIN through the stage's high-side FET / DrMOS, whose current is the
+    regulator's own input current and is accounted for.
+    """
+    def _name(idx: int) -> str:
+        return nets[idx].name if 0 <= idx < len(nets) else "?"
+
+    series_on_net: dict[str, set[str]] = {}
+    for d in directives:
+        if isinstance(d, ResistorSpec):
+            for pin in (*d.p.pins, *d.n.pins):
+                series_on_net.setdefault(_name(pin.net_index), set()).add(
+                    d.designator)
+    out: list[tuple[str, str]] = []
+    for d in directives:
+        if not isinstance(d, RegulatorSpec):
+            continue
+        own_stage = set(getattr(d, "stage_parts", ()) or ())
+        for pin in d.in_p.pins:
+            in_net = _name(pin.net_index)
+            if series_on_net.get(in_net, set()) - own_stage:
+                out.append((d.designator, in_net))
+    return out
+
+
 def build_problem(
     loaded: LoadedProject,
     per_net_layers: list[GeometryLayer] | None = None,
@@ -6028,33 +6059,17 @@ def build_problem(
     # element will show a much larger voltage drop than the annotated sinks
     # alone would predict - which can make the whole downstream rail look
     # wrong. This is correct FEM behaviour but surprises most users.
-    _nets = loaded.extracted.nets
-    def _net_name_s(idx: int) -> str:
-        return _nets[idx].name if 0 <= idx < len(_nets) else "?"
-    # Collect nets that are the "output" side of any SERIES directive.
-    series_output_nets: set[str] = set()
-    for d in loaded.annotations.directives:
-        if isinstance(d, ResistorSpec):
-            for pin in d.p.pins:
-                series_output_nets.add(_net_name_s(pin.net_index))
-            for pin in d.n.pins:
-                series_output_nets.add(_net_name_s(pin.net_index))
-    # Flag any REGULATOR whose IN_P net is also a SERIES output net.
-    for d in loaded.annotations.directives:
-        if not isinstance(d, RegulatorSpec):
-            continue
-        for pin in d.in_p.pins:
-            in_net = _net_name_s(pin.net_index)
-            if in_net in series_output_nets:
-                log.warning(
-                    "REGULATOR %s: IN_P is on net %r, which is also fed "
-                    "through a SERIES element. The regulator's input current "
-                    "flows back through that SERIES element and is NOT counted "
-                    "in 'Total active sink current'. If the SERIES element "
-                    "shows an unexpectedly large voltage drop, the regulator "
-                    "input current is the cause.",
-                    d.designator, in_net,
-                )
+    for designator, in_net in regulator_series_input_nets(
+            loaded.annotations.directives, loaded.extracted.nets):
+        log.warning(
+            "REGULATOR %s: IN_P is on net %r, which is also fed "
+            "through a SERIES element. The regulator's input current "
+            "flows back through that SERIES element and is NOT counted "
+            "in 'Total active sink current'. If the SERIES element "
+            "shows an unexpectedly large voltage drop, the regulator "
+            "input current is the cause.",
+            designator, in_net,
+        )
 
     # Re-emit physical bridges from auto-absorbed low-Ω SERIES directives.
     # The user's R2-style "0Ω jumper between two named-but-physically-

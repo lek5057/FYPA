@@ -129,3 +129,27 @@ def test_regulator_output_senses_remotely():
     assert [(p.component_designator, p.pad_designator)
             for p in r.out_sense_p.pins] == [("U6", "1")]
     assert r.out_sense_n is None
+
+
+def test_sense_pins_on_the_unindexed_rail_name_the_inheritance():
+    """A two-rail controller with PDN_SENSE_DES/PINS on its unindexed rail:
+    rail 1 inherits them, its sense pin is not on rail 1's net, and the
+    error says where the pins came from."""
+    reg = ("U5", {
+        "PDN_ROLE": "REGULATOR", "PDN_REGULATOR_TYPE": "LDO",
+        "PDN_IN_P_NET": "+5V", "PDN_IN_N_NET": "GND",
+        "PDN_V": "5", "PDN_OUT_P_NET": "+5V", "PDN_OUT_N_NET": "GND",
+        "PDN_SENSE_DES": "U6", "PDN_SENSE_PINS": "1",
+        "PDN1_V": "3.3", "PDN1_OUT_P_NET": "+3V3", "PDN1_OUT_N_NET": "GND",
+    }, [("1", P5V), ("2", GND), ("3", P3V3)])
+    load = ("U6", {"PDN_ROLE": "SINK", "PDN_I": "1A", "PDN_P_NET": "+5V",
+                   "PDN_N_NET": "GND"},
+            [("1", P5V), ("2", GND), ("3", P3V3)])
+    result = parse_annotations(
+        _proj([_source(), reg, load]), enabled_layers=[1])
+    assert any("U5#1" in e and "PDN_SENSE_DES and PDN_SENSE_PINS came from "
+               "the unindexed rail" in e and "PDN1_SENSE_PINS" in e
+               for e in result.errors), result.errors
+    # Rail 1 is dropped, so no regulator carries channel 1.
+    assert not any(isinstance(d, RegulatorSpec) and d.channel_index == 1
+                   for d in result.directives)
