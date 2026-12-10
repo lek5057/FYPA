@@ -525,7 +525,7 @@ def test_page_lists_copper_markers_with_location_and_values_only(qapp) -> None:
     page = _page([src, load, series])
     sup, ld = page.supplies, page.loads
     assert sup.table.rowCount() == 1
-    assert _cells(sup) == {"": "◎", "Type": "Source", "Net": "+12V",
+    assert _cells(sup) == {"": "◎", "On": "", "Type": "Source", "Net": "+12V",
                            "Part": "(34.2, 18.7)", "Voltage": "12 V",
                            "Issues": ""}
     assert ld.table.rowCount() == 1

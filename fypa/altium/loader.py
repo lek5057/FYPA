@@ -595,6 +595,12 @@ class LoadedProject:
         self.premerge_primitive_nets: dict[str, dict[int, int]] = (
             premerge_primitive_nets or {}
         )
+        # Labels (``U7``, ``U375#2``) the user switched off for the next
+        # solve (project ``disabled_directives``); set by the solve worker
+        # before each solve. Acts in build_problem, so unlike
+        # ``no_auto_bridge_applied`` a change needs no reload. Read with
+        # getattr: a LoadedProject from an old cache lacks it.
+        self.disabled_labels: frozenset[str] = frozenset()
         if geometry is not None:
             # Seed the cached_property's slot so the lazy compute is skipped.
             # Used by altium_viewer._apply_stackup_overrides, which already
@@ -660,8 +666,10 @@ class LoadedProject:
         # grouping and require ≥1 non-excluded source.
         excluded_idx, _ = _analyze_open_loop_rails(
             directives, self.extracted.nets)
+        off_idx = _switched_off(directives, self.extracted.nets,
+                                getattr(self, "disabled_labels", None))
         return any(
-            i not in excluded_idx
+            i not in excluded_idx and i not in off_idx
             and type(d).__name__ in {"SourceSpec", "RegulatorSpec"}
             for i, d in enumerate(directives)
         )
@@ -782,7 +790,18 @@ def format_solve_blockers(
             and type(d).__name__ in {"SourceSpec", "RegulatorSpec"}
             for i, d in enumerate(directives)
         )
-        if not closed_source:
+        off_idx = _switched_off(directives, loaded.extracted.nets,
+                                getattr(loaded, "disabled_labels", None))
+        if closed_source and not any(
+            i not in excluded_idx and i not in off_idx
+            and type(d).__name__ in {"SourceSpec", "RegulatorSpec"}
+            for i, d in enumerate(directives)
+        ):
+            reasons.append(
+                "every supply is switched off - switch at least one source "
+                "back on (Sources & Sinks tab) to solve"
+            )
+        elif not closed_source:
             reasons.append(
                 "every SOURCE/REGULATOR rail is open-loop (no SINK to draw "
                 "current) - add a SINK on the driven rail"
@@ -904,9 +923,16 @@ def _collect_active_nets(directives, extracted: ExtractedProject) -> set[int]:
     Used to restrict the FEM to rails the user actually cares about - signal
     nets without a directive don't need their own padne ``Layer`` and would
     only clutter the GUI's layer selector with hundreds of nets.
+
+    A switched-off directive (``disabled_reason``) doesn't count: a rail
+    whose every directive is off is not meshed at all, which is what makes a
+    solve with rails switched off quicker. A net it shares with a part still
+    on (GND, say) stays, through that part.
     """
     active: set[int] = set()
     for d in directives:
+        if getattr(d, "disabled_reason", None):
+            continue
         for term in _directive_terminals(d):
             for pin in term.pins:
                 if pin.net_index != NO_NET:
@@ -3278,6 +3304,9 @@ def build_solve_metadata(
             "schdoc": d.schdoc_name,
             "from_pdn_json": (d.designator or "").upper() in getattr(
                 loaded, "pdn_designators", frozenset()),
+            # Switched off for this solve (project disabled_directives, or
+            # stranded by a part that is): the reason, else None.
+            "disabled_reason": getattr(d, "disabled_reason", None),
         }
         if isinstance(d, SourceSpec):
             common["value"] = d.voltage
@@ -3383,6 +3412,9 @@ def build_solve_metadata(
 
     active_nets = sorted({_net_name(i) for i in _collect_active_nets(
         loaded.annotations.directives, proj)})
+    # Editor directive key (EDIT_<id>) -> its solve label, so the viewer can
+    # find an editor row's entry in ``directives`` (its switched-off reason).
+    editor_labels = dict(getattr(loaded, "editor_labels", None) or {})
 
     # Per-via segment records (one entry per inserted coupling Resistor),
     # returned alongside the Problem from build_problem so we can ship the
@@ -3975,6 +4007,7 @@ def build_solve_metadata(
             },
         ),
         "active_nets": active_nets,
+        "editor_labels": editor_labels,
         "vias": vias,
         "pths": pths,
         "npth": npth,
@@ -4621,28 +4654,9 @@ def _rail_display_name(net_names: set[str]) -> str:
     return ordered[0] if ordered else "(rail)"
 
 
-def _analyze_open_loop_rails(
-    directives: list, nets: list,
-) -> tuple[set[int], list[str]]:
-    """Pure open-loop analysis - no mutation.
-
-    Rails are nets joined by series elements (``ResistorSpec``); return
-    terminals (N / OUT_N / IN_N, normally GND) do not join rails - see
-    :mod:`fypa.open_loop`, which holds the rules: a sink needs its rail
-    supplied by a source (through any regulators), a source needs a load on
-    its rail, a regulator needs both. Returns ``(excluded_directive_indices,
-    warnings)``.
-
-    Shared by :func:`_flag_open_loop_rails` (which applies the exclusion and
-    surfaces the warnings) and :attr:`LoadedProject.is_solveable` (which only
-    needs to know whether any source survives) so the two never disagree - the
-    exact bug where ``is_solveable`` counted a source that the FEM build then
-    excluded, producing an empty ``Problem`` and a cryptic mesh failure.
-    """
+def _open_loop_items(directives: list) -> list:
+    """Each directive reduced to a :class:`fypa.open_loop.Item`."""
     from fypa import open_loop as OL
-
-    def _net_name(idx: int) -> str:
-        return nets[idx].name if 0 <= idx < len(nets) else "?"
 
     def tnets(term) -> set[int]:
         if term is None:
@@ -4665,13 +4679,131 @@ def _analyze_open_loop_rails(
             items.append(OL.Item("series", out=tnets(d.p), inp=tnets(d.n)))
         else:
             items.append(OL.Item("ignore"))
-    dropped, rails = OL.analyse(items)
+    return items
+
+
+def _open_loop_rail_namer(rails, items: list, nets: list):
+    """``rail_name(net_indices) -> str`` for open-loop / switched-off text."""
+    from fypa import open_loop as OL
+
+    def _net_name(idx: int) -> str:
+        return nets[idx].name if 0 <= idx < len(nets) else "?"
 
     def rail_name(nets_of: set[int]) -> str:
         names: set[str] = set()
         for root in rails.of(nets_of):
             names |= {_net_name(n) for n in OL.rail_members(rails, items, root)}
         return _rail_display_name(names or {_net_name(n) for n in nets_of})
+
+    return rail_name
+
+
+SWITCHED_OFF = "switched off"
+
+
+def normalise_off_labels(labels) -> frozenset[str]:
+    """Upper-cased, stripped switched-off labels (blank ones dropped)."""
+    return frozenset(
+        s for s in (str(x).strip().upper() for x in (labels or ())) if s)
+
+
+def _is_switched_off(d, labels: frozenset[str]) -> bool:
+    """Whether the user switched ``d`` off: its label (``U7``, ``U375#2``)
+    or its bare designator (every channel of the part) is listed. Only
+    sources, sinks and regulators can be switched off."""
+    if not labels or not isinstance(d, (SourceSpec, SinkSpec, RegulatorSpec)):
+        return False
+    return (directive_label(d).upper() in labels
+            or (d.designator or "").upper() in labels)
+
+
+def _switched_off(
+    directives: list, nets: list, labels,
+) -> dict[int, str]:
+    """``{directive index: reason}`` for everything off in this solve.
+
+    The parts the user listed (``labels``, see :func:`_is_switched_off`)
+    are off with reason :data:`SWITCHED_OFF`. So is whatever they strand,
+    by the open-loop rules (:mod:`fypa.open_loop`): a load whose supply is
+    off, a regulator whose input is off, a supply with no load left on - and
+    on up and down the tree. What the open-loop rules drop *anyway* (a rail
+    that never had a source) is not counted here: that keeps its open-loop
+    warning (:func:`_flag_open_loop_rails`)."""
+    labels = normalise_off_labels(labels)
+    if not labels:
+        return {}
+    from fypa import open_loop as OL
+
+    off = {i for i, d in enumerate(directives) if _is_switched_off(d, labels)}
+    if not off:
+        return {}
+    items = _open_loop_items(directives)
+    base, rails = OL.analyse(items)
+    stranded, _ = OL.analyse(items, off)
+    rail_name = _open_loop_rail_namer(rails, items, nets)
+    out: dict[int, str] = dict.fromkeys(off, SWITCHED_OFF)
+    for i, why in stranded.items():
+        if i in base or i in out:
+            continue
+        it = items[i]
+        if why == OL.NO_LOAD:
+            out[i] = f"nothing on {rail_name(it.out)!r} is left on"
+        else:
+            out[i] = f"{rail_name(it.inp)!r} is switched off"
+
+    # SERIES parts. A regulator's own stage parts (a DrMOS / high-side FET
+    # becomes a SERIES bridge from VIN to the switch node) go with it.
+    # Otherwise a SERIES part is off when its rail has nothing left on but
+    # did have something now off: it carries no current, and kept on it
+    # would keep the off rail's copper in the mesh.
+    stage_of: dict[str, str] = {}
+    for i in out:
+        d = directives[i]
+        if isinstance(d, RegulatorSpec):
+            for part in getattr(d, "stage_parts", ()) or ():
+                stage_of.setdefault(part.upper(), directive_label(d))
+    on_rails: set = set()
+    off_rails: set = set()
+    for i, it in enumerate(items):
+        if it.kind in ("source", "sink", "regulator"):
+            (off_rails if i in out else on_rails).update(
+                rails.of(it.out | it.inp))
+    for i, it in enumerate(items):
+        if it.kind != "series" or i in out:
+            continue
+        host = stage_of.get((directives[i].designator or "").upper())
+        if host is not None:
+            out[i] = f"its regulator {host} is off"
+            continue
+        mine = rails.of(it.out | it.inp)
+        if mine and not mine & on_rails and mine & off_rails:
+            out[i] = f"{rail_name(it.out | it.inp)!r} is switched off"
+    return out
+
+
+def _analyze_open_loop_rails(
+    directives: list, nets: list,
+) -> tuple[set[int], list[str]]:
+    """Pure open-loop analysis - no mutation.
+
+    Rails are nets joined by series elements (``ResistorSpec``); return
+    terminals (N / OUT_N / IN_N, normally GND) do not join rails - see
+    :mod:`fypa.open_loop`, which holds the rules: a sink needs its rail
+    supplied by a source (through any regulators), a source needs a load on
+    its rail, a regulator needs both. Returns ``(excluded_directive_indices,
+    warnings)``.
+
+    Shared by :func:`_flag_open_loop_rails` (which applies the exclusion and
+    surfaces the warnings) and :attr:`LoadedProject.is_solveable` (which only
+    needs to know whether any source survives) so the two never disagree - the
+    exact bug where ``is_solveable`` counted a source that the FEM build then
+    excluded, producing an empty ``Problem`` and a cryptic mesh failure.
+    """
+    from fypa import open_loop as OL
+
+    items = _open_loop_items(directives)
+    dropped, rails = OL.analyse(items)
+    rail_name = _open_loop_rail_namer(rails, items, nets)
 
     warnings: list[str] = []
     seen: set[tuple[str, str]] = set()
@@ -5319,6 +5451,42 @@ def _flag_unannotated_bridges(loaded: LoadedProject) -> list[str]:
     return messages
 
 
+def _flag_switched_off(loaded: LoadedProject) -> int:
+    """Set each directive's ``disabled_reason`` from
+    ``loaded.disabled_labels`` (see :func:`_switched_off`); returns how many
+    are off.
+
+    Reconciles rather than accumulates, like :func:`_flag_open_loop_rails`:
+    the GUI hands the worker the same LoadedProject for every Solve, so a
+    part switched back on must lose its old reason."""
+    directives = loaded.annotations.directives
+    off = _switched_off(directives, loaded.extracted.nets,
+                        getattr(loaded, "disabled_labels", None))
+    rebuilt = []
+    changed = False
+    for i, d in enumerate(directives):
+        if hasattr(d, "disabled_reason"):
+            want = off.get(i)
+            if d.disabled_reason != want:
+                d = dataclasses.replace(d, disabled_reason=want)
+                changed = True
+        rebuilt.append(d)
+    if changed:
+        loaded.annotations.directives = rebuilt
+    if off:
+        log.info("Switched off for this solve: %d directive(s) (%d listed, "
+                 "%d stranded by them).", len(off),
+                 sum(1 for r in off.values() if r == SWITCHED_OFF),
+                 sum(1 for r in off.values() if r != SWITCHED_OFF))
+    return len(off)
+
+
+def _is_off(d) -> bool:
+    """Excluded from the FEM: switched off, or on an open-loop rail."""
+    return bool(getattr(d, "disabled_reason", None)
+                or getattr(d, "solve_excluded", False))
+
+
 def _flag_open_loop_rails(loaded: LoadedProject) -> list[str]:
     """Find rails that can't carry current - an analysis group holding only
     sources (``SourceSpec`` / ``RegulatorSpec``) or only sinks (``SinkSpec``)
@@ -5579,6 +5747,10 @@ def build_problem(
     # and left out of the networks below, but kept in
     # ``loaded.annotations.directives`` so the viewer still draws the markers.
     # Their copper stays an "active" net so it's still visible in the result.
+    # Parts the user switched off (and what they strand) are flagged first;
+    # unlike open-loop ones their copper leaves the FEM - that is the point
+    # of switching them off for a quick look.
+    _flag_switched_off(loaded)
     _flag_open_loop_rails(loaded)
 
     # Build padne Layers per (physical_layer, net) - so each net is its own
@@ -6019,7 +6191,7 @@ def build_problem(
     # every single-net SOURCE/SINK in that group to it.
     return_ref_nodes: dict[int, _pp.NodeID] = {}
     for d in loaded.annotations.directives:
-        if getattr(d, "solve_excluded", False):
+        if _is_off(d):
             continue
         rg = getattr(d, "return_group", None)
         if rg is not None and rg not in return_ref_nodes:
@@ -6035,9 +6207,10 @@ def build_problem(
     # Each diode with a curve's network, so the solve can move it onto its curve.
     diode_networks: dict[str, _pp.Network] = {}
     for d in loaded.annotations.directives:
-        if getattr(d, "solve_excluded", False):
-            # Single-type rail (only sources or only sinks) - kept for display
-            # but excluded from the FEM. See _flag_open_loop_rails.
+        if _is_off(d):
+            # Switched off, or a single-type rail (only sources or only
+            # sinks) - kept for display but excluded from the FEM. See
+            # _flag_switched_off / _flag_open_loop_rails.
             continue
         net = _directive_to_network(d, layer_by_layer_and_net, return_ref_nodes)
         if net is None:

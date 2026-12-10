@@ -63,6 +63,13 @@ coupling was off for this solve.*) rather than disappearing.
 load pin, every capacitor, and the warnings from the Messages tab. The
 report ends with a sign-off block.
 
+A report made from a solve with parts
+[switched off](05-viewer-tour.md#switching-parts-off-for-a-quick-analysis)
+says so: a ▲ WARN under **Issues to resolve** names them, since their
+rails and loads are missing from the results, and the appendix's
+**Switched off** row lists each one, and what went off with it and why.
+Switch them back on and re-solve before signing a design off.
+
 ## 8.3 Reading the status
 
 | Status | Meaning |

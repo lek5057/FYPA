@@ -227,3 +227,108 @@ def test_gerber_design_shows_the_placeholder(qapp):
     assert v._ss_stack.currentIndex() == 1
     assert "Gerber" in v._ss_placeholder_label.text()
     assert v._ss_placeholder_btn.text() == "Go to the Board"
+
+
+# --- the On column: switching parts off for the solve ----------------------
+
+from PySide6.QtCore import Qt  # noqa: E402
+
+from fypa.editor_directives import editor_switch_key  # noqa: E402
+
+
+def _on_item(page, role_page, did):
+    return role_page.table.item(role_page.row_of(did), role_page._col["On"])
+
+
+def test_unticking_on_switches_the_row_off_in_the_project(qapp):
+    reg, sink = _ldo_u2(), _sink_u3()
+    v = _Viewer([reg, sink])
+    page = v.open()
+    item = _on_item(page, page.loads, sink.id)
+    assert item.checkState() == Qt.Checked
+    item.setCheckState(Qt.Unchecked)
+    assert v._project.disabled_directives == [editor_switch_key(sink.id)]
+    assert v.changes == 1                      # Solve is due
+    assert page.off_label.text() == "1 switched off"
+    _on_item(page, page.loads, sink.id).setCheckState(Qt.Checked)
+    assert v._project.disabled_directives == []
+    assert page.off_label.text() == ""
+
+
+def test_rows_show_the_project_list_and_the_last_solve(qapp):
+    reg, sink = _ldo_u2(), _sink_u3()
+    v = _Viewer([reg, sink])
+    v._project.disabled_directives = [editor_switch_key(reg.id)]
+    # The last solve: U2 switched off, which left U3 with no supply.
+    v.metadata["editor_labels"] = {editor_switch_key(reg.id): "U2",
+                                   editor_switch_key(sink.id): "U3"}
+    v.metadata["directives"] = [
+        {"label": "U2", "designator": "U2", "schdoc": "(editor)",
+         "role": "REGULATOR", "disabled_reason": "switched off"},
+        {"label": "U3", "designator": "U3", "schdoc": "(editor)",
+         "role": "SINK", "disabled_reason": "'+1V8' is switched off"},
+    ]
+    page = v.open()
+    assert _on_item(page, page.supplies, reg.id).checkState() == Qt.Unchecked
+    auto = _on_item(page, page.loads, sink.id)
+    assert auto.checkState() == Qt.PartiallyChecked
+    assert "'+1V8' is switched off" in auto.toolTip()
+    assert page.off_label.text() == "1 switched off · 1 more off with them"
+    # A click on a half-ticked box (Qt makes it a tick) switches it off.
+    auto.setCheckState(Qt.Checked)
+    assert editor_switch_key(sink.id) in v._project.disabled_directives
+
+
+def test_schematic_rows_are_keyed_by_their_solve_label():
+    md = {"label": "U375#2", "designator": "U375", "role": "REGULATOR"}
+    e = M.Entry(directive=M.new_supply(), locked=True, schematic=md)
+    assert M.switch_key(e) == "U375#2"
+    assert M.is_listed_off("U375#2", {"U375"})       # the whole part
+    assert not M.is_listed_off("U375#2", {"U375#1"})
+    reasons = M.off_reasons({"directives": [
+        {"label": "U375#2", "disabled_reason": "switched off"},
+        {"label": "J1", "disabled_reason": None}]})
+    assert reasons == {"U375#2": "switched off"}
+
+
+def test_switched_off_editor_rail_is_not_pending(qapp):
+    src = M.new_supply()
+    src.p_net, src.designator, src.voltage = "+5V", "J1", 5.0
+    M.set_ground(src, "GND")
+    load = M.new_load()
+    load.p_net, load.designator, load.current = "+5V", "U9", 1.0
+    M.set_ground(load, "GND")
+    v = _Viewer([src, load])
+    v._connected_nets = lambda net: {net}
+    v._solved_rail_nets = lambda: set()
+    assert "+5V" in v._editor_pending_rails()
+    v._project.disabled_directives = [editor_switch_key(src.id)]
+    assert v._editor_pending_rails() == {}
+
+
+def test_board_switch_updates_project_and_the_open_tab(qapp):
+    reg, sink = _ldo_u2(), _sink_u3()
+    v = _Viewer([reg, sink])
+    page = v.open()
+    key = editor_switch_key(sink.id)
+    assert v._set_switched_off([key], True) is True
+    assert v._project.disabled_directives == [key]
+    assert v._set_switched_off([key], True) is False     # no change
+    # The open tab picks it up on its next sync.
+    v._sync_sources_sinks()
+    assert _on_item(page, page.loads, sink.id).checkState() == Qt.Unchecked
+    # Switching a channel on also drops its part-wide key.
+    v._project.disabled_directives = ["U375"]
+    v._set_switched_off(["U375#2"], False)
+    assert v._project.disabled_directives == []
+
+
+def test_switched_off_summary_after_a_solve():
+    from fypa.viewer.file_menu import switched_off_summary
+
+    assert switched_off_summary({"directives": [{"label": "J1"}]}) == ""
+    text = switched_off_summary({"directives": [
+        {"disabled_reason": "switched off"},
+        {"disabled_reason": "'+5V' is switched off"},
+        {"disabled_reason": "nothing on '+12V' is left on"}]})
+    assert text.startswith("Solved with 1 part(s) switched off (2 more off")

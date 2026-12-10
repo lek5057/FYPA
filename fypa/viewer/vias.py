@@ -18,6 +18,7 @@ from fypa.viewer.overlays import (
     _MARKER_LAYER_RING_W,
     _N_NET_MARKER_EDGE,
     _N_SIDE_TERMINALS,
+    _OFF_MARKER_COLOR,
     _OVERLAY_DEFAULT_COLORS,
     _OVERLAY_DEFAULT_VIS,
     _rec_slot_tuple,
@@ -1155,7 +1156,9 @@ class _ViaRenderMixin:
             # the green outline. The style key is the role, except that a
             # regulator's output and input pins have one each (see
             # _marker_style_key).
-            per_role: dict[tuple[str, bool],
+            # A third key part marks a directive switched off for the solve
+            # (Sources & Sinks tab): drawn grey, see _OFF_MARKER_COLOR.
+            per_role: dict[tuple[str, bool, bool],
                            tuple[list[float], list[float],
                                  list[float], list[str | None]]] = {}
             # Designators whose schematic directive an editor directive
@@ -1171,6 +1174,7 @@ class _ViaRenderMixin:
                 role = d.get("role")
                 if role not in self._ROLE_MARKER_STYLE:
                     continue
+                is_off = bool(d.get("disabled_reason"))
                 # In editor mode the placed editor directives draw their own
                 # live markers (see _editor_marker_groups), so skip the solved
                 # copies of them here - otherwise each free source / sink shows
@@ -1287,7 +1291,8 @@ class _ViaRenderMixin:
                                 and pin.get("net") not in focus_marker_nets:
                             continue
                         xs, ys, zs, rcs = per_role.setdefault(
-                            (pin_style_key, is_n_side), ([], [], [], []))
+                            (pin_style_key, is_n_side, is_off),
+                            ([], [], [], []))
                         px = pin.get("x_mm", 0.0)
                         py = pin.get("y_mm", 0.0)
                         xs.append(px)
@@ -1335,7 +1340,8 @@ class _ViaRenderMixin:
                             _centroid3(link_sides[1]),
                             style["color"]))
 
-            for (style_key, is_n_side), (xs, ys, zs, rcs) in per_role.items():
+            for (style_key, is_n_side, is_off), (xs, ys, zs, rcs) in (
+                    per_role.items()):
                 if not xs:
                     continue
                 style = self._ROLE_MARKER_STYLE[style_key]
@@ -1354,7 +1360,7 @@ class _ViaRenderMixin:
                     xs=np.asarray(xs, dtype=np.float64),
                     ys=np.asarray(ys, dtype=np.float64),
                     zs=np.asarray(zs, dtype=np.float64),
-                    color=style["color"],
+                    color=_OFF_MARKER_COLOR if is_off else style["color"],
                     symbol=style["symbol"],
                     size=int(style["size"]),
                     edge_color=(_N_NET_MARKER_EDGE if is_n_side

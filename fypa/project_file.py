@@ -463,6 +463,12 @@ class ProjectFile:
     # editor directives are applied, so an editor directive cannot veto one
     # - this list is the only thing that can. Case-insensitive on use.
     no_auto_bridge: list[str] = field(default_factory=list)
+    # Sources / regulators / sinks switched off for the analysis, by label:
+    # ``U7`` (every channel of the part) or ``U375#2`` (one channel). What
+    # they feed goes off with them (fypa.altium.loader._switched_off), and an
+    # off rail's copper is not meshed, so a solve with rails off is quicker.
+    # Applied at each solve - no reload. Case-insensitive on use.
+    disabled_directives: list[str] = field(default_factory=list)
     # A Tomachie power-tree file supplying PDN_* directives, and the corner
     # ("typ" / "max") it is solved at (File > Load Custom… > Tomachie pdn.json…).
     pdn_json: str | None = None
@@ -536,6 +542,7 @@ class ProjectFile:
             "cap_overrides": [c.to_dict() for c in self.cap_overrides],
             "net_renames": dict(self.net_renames),
             "no_auto_bridge": list(self.no_auto_bridge),
+            "disabled_directives": list(self.disabled_directives),
             "pdn_json": _rel(self.pdn_json, base),
             "pdn_corner": self.pdn_corner,
             "auto_series_max_ohm": float(self.auto_series_max_ohm),
@@ -598,6 +605,9 @@ class ProjectFile:
                 for c in doc.get("cap_overrides", [])
             ],
             no_auto_bridge=[str(d) for d in doc.get("no_auto_bridge", [])],
+            # Additive; older files have nothing switched off.
+            disabled_directives=[
+                str(d) for d in doc.get("disabled_directives", [])],
             pdn_json=_abs(doc.get("pdn_json"), base),
             pdn_corner=str(doc.get("pdn_corner", "typ")),
             # Additive like cap_overrides; older files get the default.

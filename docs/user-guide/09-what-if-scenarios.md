@@ -42,11 +42,19 @@ blank to keep the base value, and fill in only what you want to try:
   coefficient and heat spreading.
 - **Stackup:** each copper layer's thickness in µm, with ½ / 1 / 1½ / 2 /
   3 oz quick picks (and **Set every layer to…**), and its resistivity.
+- **Switch off:** tick the sources, regulators and sinks to leave out of
+  this What-If (type in the filter box to find one). What they feed goes
+  off with them, just as on the
+  [Sources & Sinks tab](05-viewer-tour.md#switching-parts-off-for-a-quick-analysis),
+  and a rail with nothing left on is not meshed, so the What-If solves
+  quicker. Parts the base already has off are shown ticked and greyed.
 
 A What-If is solved with the same design, the same directives and the same
 mesh settings as the base, so the comparison reflects only your change.
 Load currents, source voltages and copper shapes can't be changed in a
-What-If. Vias can be added - see 9.3.
+What-If. Switching a part off in the base design itself (Sources & Sinks
+tab) changes what every What-If is compared with, so their results show
+as out of date until they are run again. Vias can be added - see 9.3.
 
 **Save** keeps it; **Save and Run** also solves it straight away. A What-If
 can be saved with nothing changed, to add vias to it afterwards (9.3), but

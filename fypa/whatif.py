@@ -140,6 +140,12 @@ class WhatIfScenario:
     # Clearance (mm) the pours / planes those vias pass through are repoured
     # with; None = the board's PlaneClearance rule.
     via_clearance_mm: float | None = None
+    # Sources / regulators / sinks this scenario switches off, on top of the
+    # base's own list (project disabled_directives); same keys (U7,
+    # U375#2, EDIT_<id> - fypa.autosetup.manual.switch_key). What they feed
+    # goes off with them and an off rail is not meshed, so a scenario can
+    # look at one corner of the board quickly.
+    disabled_directives: list[str] = field(default_factory=list)
     # Absolute path of the result pickle (made relative on project save).
     result_pickle: str | None = None
     # base_fingerprint() of the base the result was solved against.
@@ -153,7 +159,8 @@ class WhatIfScenario:
 
     def has_changes(self) -> bool:
         return bool(self.settings_overrides or self.stackup_thickness_mm
-                    or self.layer_resistivity or self.added_vias)
+                    or self.layer_resistivity or self.added_vias
+                    or self.disabled_directives)
 
     def is_stale(self, current_fingerprint: str | None) -> bool:
         return (self.status == STATUS_OK and current_fingerprint is not None
@@ -168,6 +175,7 @@ class WhatIfScenario:
             layer_resistivity=dict(self.layer_resistivity),
             added_vias=list(self.added_vias),
             via_clearance_mm=self.via_clearance_mm,
+            disabled_directives=list(self.disabled_directives),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -184,6 +192,7 @@ class WhatIfScenario:
                 for k, v in sorted(self.layer_resistivity.items())},
             "added_vias": [v.to_dict() for v in self.added_vias],
             "via_clearance_mm": self.via_clearance_mm,
+            "disabled_directives": list(self.disabled_directives),
             "result_pickle": self.result_pickle,
             "base_fingerprint": self.base_fingerprint,
             "status": self.status,
@@ -220,6 +229,10 @@ class WhatIfScenario:
             layer_resistivity=_int_map(d.get("layer_resistivity")),
             added_vias=vias_from_dicts(d.get("added_vias")),
             via_clearance_mm=_clearance(d.get("via_clearance_mm")),
+            # Additive: older scenarios switch nothing off.
+            disabled_directives=[
+                str(k).upper() for k in (d.get("disabled_directives") or [])
+                if str(k).strip()],
             result_pickle=(None if not d.get("result_pickle")
                            else str(d["result_pickle"])),
             base_fingerprint=(None if d.get("base_fingerprint") is None
@@ -390,8 +403,11 @@ def _fmt_value(kind: str, v) -> str:
 
 
 def describe_changes(scenario: WhatIfScenario, base_settings,
-                     stackup_rows: list[dict] | None = None) -> list[str]:
-    """Human-readable ``"Board temperature: 20 → 60 °C"`` lines."""
+                     stackup_rows: list[dict] | None = None,
+                     display_names: dict[str, str] | None = None) -> list[str]:
+    """Human-readable ``"Board temperature: 20 → 60 °C"`` lines.
+    ``display_names`` turns switch keys (``EDIT_<id>``) into what the user
+    calls the part (``U3``, a marker's name)."""
     lines: list[str] = []
     for key, label, unit, kind in TUNABLE_FIELDS:
         if key not in scenario.settings_overrides:
@@ -427,7 +443,17 @@ def describe_changes(scenario: WhatIfScenario, base_settings,
                      f"{_fmt_num(old)} → {_fmt_num(rho)} µΩ·cm")
     lines.extend(describe_added_vias(scenario.added_vias,
                                      scenario.via_clearance_mm))
+    if scenario.disabled_directives:
+        lines.append("Switched off: " + ", ".join(
+            display_names.get(k, k) if display_names else k
+            for k in scenario.disabled_directives))
     return lines
+
+
+def scenario_disabled(base_disabled, scenario: WhatIfScenario) -> set[str]:
+    """What a scenario's solve switches off: the base's list plus its own."""
+    return ({str(k).upper() for k in (base_disabled or ())}
+            | {str(k).upper() for k in scenario.disabled_directives})
 
 
 # ---------------------------------------------------------------------------

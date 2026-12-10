@@ -41,9 +41,20 @@ class _PendingRailsMixin:
         ``{rail_name: [member nets]}``."""
         if self._project is None:
             return {}
+        from fypa.autosetup.manual import is_listed_off
+        from fypa.editor_directives import editor_switch_key
+
+        # A part switched off for the solve doesn't make its rail pending:
+        # the solve leaves that rail out on purpose.
+        off = {str(k).upper() for k in (
+            getattr(self._project, "disabled_directives", None) or [])}
         groups: list[dict] = []
         for d in self._project.editor_directives:
             if d.role not in ("SOURCE", "SINK") or not d.p_net:
+                continue
+            if off and (is_listed_off(editor_switch_key(d.id), off)
+                        or (d.designator
+                            and is_listed_off(d.designator, off))):
                 continue
             conn = self._connected_nets(d.p_net)
             target = None

@@ -116,6 +116,31 @@ def _ask_reload_unchanged(parent, project_name: str) -> bool:
     return box.clickedButton() is reload_btn
 
 
+def switched_off_summary(metadata: dict | None) -> str:
+    """"Solved with 3 parts switched off (2 more off with them)", or "" when
+    the solve had nothing off (see fypa.altium.loader._switched_off)."""
+    reasons = [d.get("disabled_reason")
+               for d in (metadata or {}).get("directives") or ()
+               if d.get("disabled_reason")]
+    if not reasons:
+        return ""
+    listed = sum(1 for r in reasons if r == "switched off")
+    more = len(reasons) - listed
+    text = f"Solved with {listed} part(s) switched off"
+    if more:
+        text += f" ({more} more off with them)"
+    return text + " - see the Sources & Sinks tab."
+
+
+def _report_switched_off(window, metadata: dict | None) -> None:
+    text = switched_off_summary(metadata)
+    if text:
+        try:
+            window.statusBar().showMessage(text, 15000)
+        except RuntimeError:
+            pass
+
+
 class _FileMenuMixin:
     """File menu, and project file save / open."""
 
@@ -1344,6 +1369,7 @@ class _FileMenuMixin:
         dialog_width_text: str | None = None,
         added_vias: list | None = None,
         via_clearance_mm: float | None = None,
+        disabled_directives: set[str] | None = None,
     ) -> None:
         """Show an indeterminate progress dialog and run :class:`_SolveWorker`
         off-thread; on success, refresh this viewer in place via
@@ -1417,6 +1443,12 @@ class _FileMenuMixin:
                 for d in (getattr(getattr(self, "_project", None),
                                   "no_auto_bridge", []) or [])
             },
+            # Parts switched off (Sources & Sinks tab): the live project's
+            # list unless the caller (a What-If) passes its own.
+            disabled_directives=(
+                set(disabled_directives) if disabled_directives is not None
+                else set(getattr(getattr(self, "_project", None),
+                                 "disabled_directives", []) or [])),
             pdn_json=_tomachie_pdn_choice(self, prjpcb_path)[0],
             pdn_corner=_tomachie_pdn_choice(self, prjpcb_path)[1],
             auto_series_max_ohm=getattr(
@@ -1582,7 +1614,9 @@ class _FileMenuMixin:
         warn_a: float, pct: float, new_settings,
     ) -> None:
         """Solve worker finished - refresh this viewer in place."""
-        self._apply_solve_result(
+        ok = self._apply_solve_result(
             new_solution, metadata, loaded_project, new_settings,
             warn_a, pct, mark_solved_since_save=True,
         )
+        if ok is not False:
+            _report_switched_off(self, metadata)

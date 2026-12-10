@@ -102,7 +102,9 @@ class WhatIfDialog(QDialog):
     placeholder; a blank field means "same as base"."""
 
     def __init__(self, parent, scenario: W.WhatIfScenario, base_settings,
-                 stackup_rows: list[dict], existing_names: list[str]) -> None:
+                 stackup_rows: list[dict], existing_names: list[str],
+                 switchable: list[tuple[str, str, str]] = (),
+                 base_off: set[str] | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("What-if")
         self._scenario = scenario
@@ -251,6 +253,8 @@ class WhatIfDialog(QDialog):
             self._thk_edits[lid] = thk
             self._rho_edits[lid] = rho
         body_layout.addWidget(stack_box)
+        self._build_switch_box(body_layout, scenario, switchable,
+                               base_off or set())
         body_layout.addStretch(1)
 
         scroll = QScrollArea()
@@ -344,6 +348,73 @@ class WhatIfDialog(QDialog):
             self._mark(edit, self._text_differs(
                 edit.text(), self._base_rho.get(lid), 1e-12))
 
+    def _build_switch_box(self, body_layout, scenario, switchable,
+                          base_off: set[str]) -> None:
+        """Parts this what-if switches off, on top of the base's. Ticked =
+        off; a part the base already has off is shown ticked and greyed."""
+        from fypa.autosetup.manual import is_listed_off
+
+        self._base_off = {k.upper() for k in base_off}
+        self._switch_list = None
+        if not switchable:
+            return
+        box = QGroupBox("Switch off")
+        lay = QVBoxLayout(box)
+        note = QLabel(
+            "Tick the sources, regulators and sinks to leave out of this "
+            "what-if. What they feed goes off with them, and a rail with "
+            "nothing left on is not meshed - quick for looking at one part "
+            "of the board.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"QLabel {{ color: {_T()['fg_label']}; }}")
+        lay.addWidget(note)
+        self._switch_filter = QLineEdit()
+        self._switch_filter.setPlaceholderText("Filter by name or role")
+        self._switch_filter.textChanged.connect(self._filter_switches)
+        lay.addWidget(self._switch_filter)
+        lst = QListWidget()
+        mine = {k.upper() for k in scenario.disabled_directives}
+        for key, name, role in switchable:
+            item = QListWidgetItem(f"{name}    {role.title()}")
+            item.setData(Qt.UserRole, key)
+            if is_listed_off(key, self._base_off):
+                item.setFlags(Qt.ItemIsUserCheckable)      # shown, not editable
+                item.setCheckState(Qt.Checked)
+                item.setToolTip("Already off in the base design (Sources & "
+                                "Sinks tab).")
+            else:
+                item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+                item.setCheckState(Qt.Checked if key in mine
+                                   else Qt.Unchecked)
+            lst.addItem(item)
+        lst.setMinimumHeight(140)
+        lay.addWidget(lst)
+        self._switch_list = lst
+        body_layout.addWidget(box)
+
+    def _filter_switches(self, text: str) -> None:
+        lst = self._switch_list
+        if lst is None:
+            return
+        want = text.strip().lower()
+        for i in range(lst.count()):
+            item = lst.item(i)
+            item.setHidden(bool(want) and want not in item.text().lower())
+
+    def switched_off_keys(self) -> list[str]:
+        """The parts ticked here, the base's own off parts left out."""
+        lst = self._switch_list
+        if lst is None:
+            return list(self._scenario.disabled_directives)
+        out = []
+        for i in range(lst.count()):
+            item = lst.item(i)
+            key = str(item.data(Qt.UserRole))
+            if (item.checkState() == Qt.Checked
+                    and item.flags() & Qt.ItemIsEnabled):
+                out.append(key)
+        return out
+
     def _set_all_thickness(self, um) -> None:
         if um is None:
             return
@@ -435,19 +506,24 @@ class WhatIfDialog(QDialog):
         # A what-if may be saved with nothing changed here: its change can
         # be vias punched on the Board afterwards. It can't be RUN with
         # nothing to compare, though.
+        disabled = self.switched_off_keys()
         if (self.run_requested
-                and not (overrides or thick or rho or s.added_vias)):
+                and not (overrides or thick or rho or s.added_vias
+                         or disabled)):
             raise ValueError(
-                "Nothing is changed from the base yet - set a value to run "
-                "it, or press Save and add vias with Punch vias.")
+                "Nothing is changed from the base yet - set a value or "
+                "switch a part off to run it, or press Save and add vias "
+                "with Punch vias.")
         changed = (overrides != s.settings_overrides
                    or thick != s.stackup_thickness_mm
-                   or rho != s.layer_resistivity)
+                   or rho != s.layer_resistivity
+                   or disabled != s.disabled_directives)
         s.name = name
         s.notes = self.notes_edit.toPlainText().strip()
         s.settings_overrides = overrides
         s.stackup_thickness_mm = thick
         s.layer_resistivity = rho
+        s.disabled_directives = disabled
         if changed and s.status != W.STATUS_NOT_RUN:
             # Different inputs: the stored result no longer belongs to it.
             s.status = W.STATUS_NOT_RUN
@@ -961,6 +1037,13 @@ class _WhatIfMixin:
             "auto_series": getattr(proj, "auto_series_max_ohm", None),
             "variant": getattr(proj, "variant", None),
         }
+        # Switching a part off in the base changes what a what-if is
+        # compared with, so its result goes out of date. Only when set, so
+        # what-ifs run before this existed keep their fingerprint.
+        off = sorted(str(d).upper() for d in (
+            getattr(proj, "disabled_directives", None) or []))
+        if off:
+            extra["disabled_directives"] = off
         return W.base_fingerprint(
             SolveSettings.from_metadata(meta),
             meta.get("stackup_overrides") or {}, extra)
@@ -1082,7 +1165,8 @@ class _WhatIfMixin:
             item.setForeground(_qcolor(color))
             item.setToolTip("\n".join(W.describe_changes(
                 s, self._solve_settings,
-                (self._whatif_base_pair()[1] or {}).get("stackup")))
+                (self._whatif_base_pair()[1] or {}).get("stackup"),
+                self._whatif_switch_names()))
                 or "(no changes)")
             lst.addItem(item)
             if s.id == self._whatif_selected_id:
@@ -1124,7 +1208,8 @@ class _WhatIfMixin:
         else:
             lines = W.describe_changes(
                 s, self._solve_settings,
-                (self._whatif_base_pair()[1] or {}).get("stackup"))
+                (self._whatif_base_pair()[1] or {}).get("stackup"),
+                self._whatif_switch_names())
             parts = [_esc(x) for x in lines] or ["(no changes)"]
             text = "<br>".join(parts)
             if s.notes:
@@ -1189,12 +1274,29 @@ class _WhatIfMixin:
         menu.addAction("Make this the base…", self._on_whatif_apply)
         menu.exec(self._whatif_list.viewport().mapToGlobal(pos))
 
+    def _whatif_switch_names(self) -> dict[str, str]:
+        """Switch key -> what the user calls the part (a free marker's
+        name rather than its EDIT_<id> key)."""
+        from fypa.editor_directives import editor_switch_key
+
+        proj = getattr(self, "_project", None)
+        if proj is None:
+            return {}
+        return {editor_switch_key(d.id): d.display_name
+                for d in proj.editor_directives}
+
     def _whatif_edit_dialog(self, scenario: W.WhatIfScenario) -> QDialog:
+        from fypa.autosetup.manual import switchable_parts
+
         _sol, meta = self._whatif_base_pair()
+        proj = getattr(self, "_project", None)
         return WhatIfDialog(
             self, scenario, self._solve_settings,
             list((meta or {}).get("stackup") or []),
-            [s.name for s in self._whatifs])
+            [s.name for s in self._whatifs],
+            switchable=switchable_parts(meta, self._whatif_switch_names()),
+            base_off={str(k).upper() for k in (
+                getattr(proj, "disabled_directives", None) or [])})
 
     def _on_whatif_new(self) -> None:
         if not self._whatif_base_is_solved():
@@ -1447,6 +1549,9 @@ class _WhatIfMixin:
             write_solve_cache=False,
             added_vias=list(s.added_vias),
             via_clearance_mm=s.via_clearance_mm,
+            # The base's switched-off parts plus this what-if's own.
+            disabled_directives=W.scenario_disabled(
+                getattr(proj, "disabled_directives", None), s),
         )
         # _start_solve_worker may refuse (another solve running).
         if getattr(self, "_solve_worker", None) is None:

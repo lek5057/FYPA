@@ -65,6 +65,18 @@ def merged_net_targets(loaded) -> dict[int, int]:
     return out
 
 
+def editor_switch_key(directive_id: str) -> str:
+    """How the project's switched-off list names an editor directive."""
+    return f"EDIT_{directive_id}".upper()
+
+
+def resolve_switch_keys(keys, editor_labels) -> frozenset[str]:
+    """The switched-off list with editor keys (``EDIT_<id>``) turned into the
+    solve labels :func:`apply_editor_directives` gave them."""
+    labels = editor_labels or {}
+    return frozenset(labels.get(str(k).upper(), str(k).upper()) for k in keys)
+
+
 def apply_editor_directives(loaded, editor_directives) -> list[str]:
     """Append synthetic SourceSpec / SinkSpec / ResistorSpec specs to
     ``loaded.annotations.directives`` - one per editor directive.
@@ -430,6 +442,15 @@ def apply_editor_directives(loaded, editor_directives) -> list[str]:
         start = max((c for c in existing or () if c is not None), default=0) + 1
         for i, eid in enumerate(ids):
             channel_of[eid] = start + i
+    # The solve label each editor directive gets (U3, U3#2, or a free
+    # marker's EDIT_<id>), keyed by editor_switch_key: the switched-off list
+    # names editor rows that way, since their channel numbers can shift.
+    loaded.editor_labels = {
+        editor_switch_key(ed.id): (
+            (ed.designator or f"EDIT_{ed.id}")
+            + (f"#{channel_of[ed.id]}" if ed.id in channel_of else ""))
+        for ed in editor_directives
+    }
     # Regulators are resolved in the loop but built after it: an SMPS needs
     # its input voltage for the gain, and that comes from whichever source
     # or regulator feeds its input - possibly another editor directive.

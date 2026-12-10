@@ -3691,6 +3691,13 @@ class SourceSpec(_BaseSpec):
     # result to the range's ends (see fypa.worst_case). ``None`` = not given.
     v_min: float | None = None
     v_max: float | None = None
+    # Why this directive is switched off for the solve, or ``None`` when it
+    # is on. Set at each solve from the project's switched-off list - the
+    # part itself, or one it stranded ("its rail is switched off"). Like
+    # ``solve_excluded`` the directive stays so the viewer draws its marker,
+    # but it builds no network and its copper is not meshed for it - see
+    # :func:`fypa.altium.loader._flag_switched_off`.
+    disabled_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3714,6 +3721,7 @@ class SinkSpec(_BaseSpec):
     # models - the IC package's internal pin-to-pin resistance, which is a
     # property of the part, not of the board.
     pin_coupling_ohm: float | None = None
+    disabled_reason: str | None = None  # see SourceSpec.disabled_reason
 
 
 @dataclass(frozen=True)
@@ -3734,6 +3742,9 @@ class ResistorSpec(_BaseSpec):
     # Non-None when FYPA modelled an unannotated low-value resistor on its own
     # (see DEFAULT_AUTO_SERIES_MAX_OHM); the text says why.
     auto_reason: str | None = None
+    # Never set by the user directly: a SERIES part is off when the rail it
+    # sits on is (see SourceSpec.disabled_reason).
+    disabled_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3865,6 +3876,7 @@ class RegulatorSpec(_BaseSpec):
     dropout: float | None = None
     vin_min: float | None = None
     vin_max: float | None = None
+    disabled_reason: str | None = None  # see SourceSpec.disabled_reason
 
 
 def regulator_input_gain(d: RegulatorSpec) -> float | None:

@@ -794,6 +794,11 @@ panel lists:
 Switching the display mode from *Voltage* to *Current Density* shows
 the current flow across the copper from source to sink.
 
+Every directive is solved unless you switch it off in the viewer - a
+schematic parameter can't switch a part off. To solve only part of a
+large board quickly, see
+[Switching parts off](05-viewer-tour.md#switching-parts-off-for-a-quick-analysis).
+
 ## 1.8 Troubleshooting
 
 | Message or symptom                                | Likely cause                                                        | Fix                                                                          |

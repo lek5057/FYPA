@@ -268,6 +268,19 @@ def design_findings(metadata: dict, solution, solve_stale: bool
         out.append(_msg_finding(FAIL, msg, "annotation error"))
     for msg in metadata.get("connectivity_breaks") or []:
         out.append(_msg_finding(FAIL, msg, "copper connectivity break"))
+    off = [d for d in metadata.get("directives") or ()
+           if d.get("disabled_reason")]
+    if off:
+        names = ", ".join(str(d.get("display_name") or d.get("label")
+                              or d.get("designator") or "?") for d in off)
+        n = len(off)
+        out.append(Finding(
+            WARN,
+            f"{n} part{'' if n == 1 else 's'} switched off for this solve",
+            "Not solved, so their rails and loads are missing from the "
+            f"results below: {names}. Switch them back on (Sources & Sinks "
+            "tab) and re-solve before signing the design off.",
+            None, "parts switched off", "switched-off"))
     special = set(metadata.get("open_loop_rails") or []) | set(
         metadata.get("unannotated_bridges") or [])
     for msg in metadata.get("open_loop_rails") or []:

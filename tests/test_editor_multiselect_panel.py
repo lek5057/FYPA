@@ -278,12 +278,51 @@ def test_a_mixed_role_selection_shows_only_text_and_no_controls(viewer):
     _sweep(viewer, 0, 0, 35, 20)
     assert len(viewer._editor_multi) == 3
     assert any("Multiple objects selected" in t for t in _panel_texts(viewer))
-    # No editable controls at all for a mixed bag.
+    # No editable fields for a mixed bag - only Switch off / on, which
+    # apply to any mix of sources and sinks.
     assert viewer._mf_current is None
     assert viewer._mf_pnet is None
     from PySide6.QtWidgets import QLineEdit, QPushButton
     assert viewer._multi_form_host.findChildren(QLineEdit) == []
-    assert viewer._multi_form_host.findChildren(QPushButton) == []
+    assert sorted(b.text() for b in viewer._multi_form_host.findChildren(
+        QPushButton)) == ["Switch off", "Switch on"]
+
+
+def test_switch_off_and_on_for_a_box_selection(viewer):
+    from PySide6.QtWidgets import QPushButton
+
+    from fypa.editor_directives import editor_switch_key
+
+    viewer._project.upsert_directive(_sink("U1"))
+    viewer._project.upsert_directive(_sink("U2"))
+    _sweep(viewer, 0, 0, 35, 20)
+    ids = [e["id"] for e in viewer._editor_multi]
+    buttons = {b.text(): b for b in
+               viewer._multi_form_host.findChildren(QPushButton)}
+    buttons["Switch off"].click()
+    assert viewer._project.disabled_directives == sorted(
+        editor_switch_key(i) for i in ids)
+    buttons["Switch on"].click()
+    assert viewer._project.disabled_directives == []
+
+
+def test_include_in_solve_box_on_the_single_form(viewer):
+    from PySide6.QtWidgets import QCheckBox
+
+    from fypa.editor_directives import editor_switch_key
+
+    d = _sink("U1")
+    viewer._project.upsert_directive(d)
+    viewer._editor_multi = []
+    viewer._editor_selection = {"kind": "component", "designator": "U1"}
+    viewer._populate_editor_form()
+    lay = viewer._editor_form_layout
+    boxes = [lay.itemAt(i).widget() for i in range(lay.count())
+             if isinstance(lay.itemAt(i).widget(), QCheckBox)]
+    assert [b.text() for b in boxes] == ["Include in solve"]
+    assert boxes[0].isChecked()
+    boxes[0].setChecked(False)
+    assert viewer._project.disabled_directives == [editor_switch_key(d.id)]
 
 
 def test_a_mixed_selection_names_the_roles_it_found(viewer):

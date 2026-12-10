@@ -387,6 +387,50 @@ class _MarqueeMixin:
                 objs.append(seeded)
         return objs
 
+    @staticmethod
+    def _multi_switch_keys(entries: list[dict]) -> list[str]:
+        """Switch keys (fypa.autosetup.manual.switch_key) of the selected
+        sources, regulators and sinks: an editor directive by its id, a
+        schematic part by its designator (every channel of it)."""
+        from fypa.editor_directives import editor_switch_key
+
+        keys: list[str] = []
+        for e in entries:
+            if e.get("role") not in ("SOURCE", "SINK", "REGULATOR"):
+                continue
+            if e.get("kind") == "directive" and e.get("id"):
+                keys.append(editor_switch_key(e["id"]))
+            elif e.get("kind") == "schematic" and e.get("id"):
+                keys.append(str(e["id"]).upper())
+        return keys
+
+    def _add_multi_switch_buttons(self, lay, entries: list[dict]) -> None:
+        """Switch off / Switch on for the whole selection (no Apply), as the
+        Sources & Sinks tab's On column does row by row."""
+        keys = self._multi_switch_keys(entries)
+        if not keys:
+            return
+        row = QHBoxLayout()
+        for text, off, tip in (
+                ("Switch off", True,
+                 "Leave the selected parts out of the solve - what they feed "
+                 "goes off with them, and a rail with nothing left on is not "
+                 "meshed. Press Solve to see the result."),
+                ("Switch on", False,
+                 "Put the selected parts back into the solve.")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, o=off: self._on_multi_switch(o))
+            row.addWidget(b)
+        lay.addLayout(row)
+
+    def _on_multi_switch(self, off: bool) -> None:
+        keys = self._multi_switch_keys(self._editor_multi)
+        if self._set_switched_off(keys, off):
+            self.statusBar().showMessage(
+                f"{'Switched off' if off else 'Switched on'} {len(keys)} "
+                "part(s) - press Solve to see the result.", 6000)
+
     def _populate_multi_editor_form(self) -> None:
         """Build the side-panel form for a marquee multi-selection.
 
@@ -430,6 +474,7 @@ class _MarqueeMixin:
             info.setWordWrap(True)
             info.setStyleSheet(f"color: {t['fg_muted']};")
             lay.addWidget(info)
+            self._add_multi_switch_buttons(lay, entries)
             self._update_editor_panel()
             return
 
@@ -445,6 +490,7 @@ class _MarqueeMixin:
         roll.setWordWrap(True)
         roll.setStyleSheet(f"color: {t['fg_muted']}; font-size: 8pt;")
         lay.addWidget(roll)
+        self._add_multi_switch_buttons(lay, entries)
         note = QLabel(
             f"A row showing <b>*</b> differs between the selected {noun}s. "
             "Apply writes only the rows you edit - the rest are left as "

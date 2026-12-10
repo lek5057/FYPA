@@ -189,6 +189,11 @@ _N_SIDE_TERMINALS = frozenset({"N", "OUT_N", "IN_N"})
 # return-net markers apart from the black-outlined P-side ones.
 _N_NET_MARKER_EDGE = "#008000"
 
+# Fill of a marker whose directive was switched off for the solve (the
+# Sources & Sinks tab's On column, or stranded by a part that is): grey,
+# so it reads as "there, but not solved".
+_OFF_MARKER_COLOR = "#7a7a7a"
+
 
 
 # Width (px) of the outer layer-colour ring drawn around source / sink /

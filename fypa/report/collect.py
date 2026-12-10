@@ -911,9 +911,37 @@ def _setup_rows(metadata: dict, solution, settings: ReportSettings,
                  "plus maximum minus nominal (the rail lightly loaded). An "
                  "SMPS drawing more input current at a low input is not "
                  "included."))
+    off = _switched_off_text(metadata)
+    if off:
+        rows.append(("Switched off", off))
     rows.append(("Solve status", "Stale: the design was edited after this "
                  "solve" if solve_stale else "Current"))
     return rows
+
+
+def _switched_off_text(metadata: dict) -> str:
+    """The parts left out of this solve (Sources & Sinks tab, What-If):
+    those switched off, then what went off with them and why - so a result
+    with rails switched off is never read as the full-load one."""
+    listed: list[str] = []
+    stranded: list[str] = []
+    for d in metadata.get("directives") or ():
+        why = d.get("disabled_reason")
+        if not why:
+            continue
+        name = str(d.get("display_name") or d.get("label")
+                   or d.get("designator") or "?")
+        if why == "switched off":
+            listed.append(name)
+        else:
+            stranded.append(f"{name} ({why})")
+    if not listed and not stranded:
+        return ""
+    text = ("Not solved, results exclude them: " + ", ".join(listed)
+            if listed else "Not solved")
+    if stranded:
+        text += " · off with them: " + ", ".join(stranded)
+    return text
 
 
 # Colours for the embedded topology diagram - a light variant of the viewer's

@@ -263,6 +263,46 @@ An edit made elsewhere - on the Board, the Topology tab or by Auto setup -
 refreshes the table and starts a fresh history, since stepping back over
 it would undo that edit too.
 
+### Switching parts off for a quick analysis
+
+The **On** column switches a source, regulator or sink off for the next
+solves, without deleting it. An off part is not solved: nothing it
+supplies or draws is in the result, and a rail with nothing left on is
+left out of the mesh, so a large board solves much faster when you only
+want to look at one corner of it. Untick the box, then press **Solve**.
+
+Switching a part off can take others with it - the solve works this out
+from the rails:
+
+- A **source or regulator** that is off takes its rail with it: the sinks
+  on that rail, and any regulator fed from it, go off too (and so on down
+  the chain).
+- A **sink** or **regulator input** that is off leaves its supply with
+  nothing to feed; when nothing on a rail is left on, its source goes off
+  as well.
+- Series elements (sense resistors, 0 Ω links) on a rail that is off go
+  off with it.
+
+A part that went off this way shows a part-filled (■) box, and its
+tooltip says why - *'P1V8' is switched off*, *nothing on 'P3V3' is left
+on*, *its regulator U7 is off*. Ticking it does nothing until you switch
+its supply back on. On the Board an off part's markers are drawn grey.
+
+After the solve the status bar says how many parts were off (*Solved with
+2 part(s) switched off (5 more off with them)*). A multi-channel part is
+switched per channel (`U375#2`); its designator alone switches every
+channel. The list is saved in the `.fypa` project, so it is still off
+when you reopen it. A solve with anything off is never written to the
+solve cache, and the [report](08-design-report.md) lists what was off and
+flags the results as partial. Leave at least one supply on: a solve with
+every supply off is refused.
+
+The same switch is on the Board in editor mode: **Include in solve** in
+a part's form, and **Switch off** / **Switch on** for a box selection
+(see [Editing several sinks at once](02-sources-and-sinks-editor.md#26-editing-several-sinks-at-once)).
+To try a part off without changing the design, switch it off in a
+[What-If](09-what-if-scenarios.md#92-making-a-what-if) instead.
+
 Series elements (sense resistors, ferrites, 0 Ω links) are set up on the
 **Bridges** tab. A Gerber import has no parts and pins to list, so the tab
 says so and points you to the Board. A window opened from a saved result

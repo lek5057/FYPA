@@ -673,8 +673,14 @@ _MARK_TIP = ("🔒 defined in the schematic - select it and Override to edit it 
              "here · ◎ a free marker placed on the Board")
 _ISSUES_TIP = ("✖ an error: Solve waits until it is fixed · ⚠ a warning: the "
                "solve runs, but check it")
+_ON_TIP = ("Include it in the solve. Untick to switch it off for a quick "
+           "analysis: what it feeds goes off with it (a source's loads, a "
+           "regulator's rail), and a rail with nothing left on is left out "
+           "of the mesh, so the solve is quicker. Half ticked: on here, but "
+           "off in the last solve because something it depends on is off.")
 _SUPPLY_COLUMNS: tuple[tuple[str, str], ...] = (
     ("", _MARK_TIP),
+    ("On", _ON_TIP),
     ("Type", "Source: an ideal supply. LDO / Switcher: a regulator fed from "
              "its input net."),
     ("Net", "The net it supplies."),
@@ -684,6 +690,7 @@ _SUPPLY_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 _LOAD_COLUMNS: tuple[tuple[str, str], ...] = (
     ("", _MARK_TIP),
+    ("On", _ON_TIP),
     ("Net", "The net it draws from."),
     ("Part", "The part it sits on; a free marker shows where it is."),
     ("Current", "Current drawn. Click a cell to type it (0.25, 250 mA, 250m)."),
@@ -726,12 +733,19 @@ class _RolePage(QWidget):
 
     changed = Signal()
     locate = Signal(str)      # a free marker's directive id
+    switched = Signal()       # a row's On box was changed
 
-    def __init__(self, mode: str, view, entries: list[M.Entry]) -> None:
+    def __init__(self, mode: str, view, entries: list[M.Entry],
+                 off: set[str] | None = None,
+                 reasons: dict[str, str] | None = None) -> None:
         super().__init__()
         self.mode = mode
         self.view = view
         self.entries = entries
+        # Shared with the other sub-tab (SourcesSinksPage owns them): the
+        # switched-off keys (M.switch_key) and the last solve's reasons.
+        self.off: set[str] = off if off is not None else set()
+        self.reasons: dict[str, str] = reasons if reasons is not None else {}
         self._issues: dict[str, tuple[str, str]] = {}   # id -> (level, text)
         self.columns = _SUPPLY_COLUMNS if mode == "supply" else _LOAD_COLUMNS
         self._col = {name: i for i, (name, _tip) in enumerate(self.columns)}
@@ -760,7 +774,7 @@ class _RolePage(QWidget):
         self.table.setWordWrap(False)
         self.table.currentCellChanged.connect(
             lambda row, _c, prev, _pc: self._on_row(row) if row != prev else None)
-        self.col_filter = TableColumnFilter(self.table, skip_cols=[0])
+        self.col_filter = TableColumnFilter(self.table, skip_cols=[0, 1])
         self.col_filter.changed.connect(self._apply_filter)
         head = self.table.horizontalHeader()
         head.setSectionResizeMode(QHeaderView.Interactive)
@@ -904,7 +918,11 @@ class _RolePage(QWidget):
                    "values are edited here, its place and net on the Board")
         else:
             tip = ""
+        key = M.switch_key(e)
+        listed = M.is_listed_off(key, self.off)
+        auto = self.reasons.get(key) if not listed else None
         color = (QColor(t["err"]) if level == "error"
+                 else QColor(t["fg_muted"]) if listed or auto
                  else QColor(t["fg_dim"]) if e.locked else None)
         value_col = self._value_col()
         for name, (text_, num) in cells.items():
@@ -924,6 +942,19 @@ class _RolePage(QWidget):
             else:
                 it.setData(Qt.ForegroundRole, None)
         self.table.item(r, 0).setData(Qt.UserRole, d.id)
+        on = self.table.item(r, self._col["On"])
+        on.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled
+                    | Qt.ItemIsUserCheckable)
+        on.setText("")
+        on.setCheckState(Qt.Unchecked if listed
+                         else Qt.PartiallyChecked if auto else Qt.Checked)
+        # Sort: on, then off with something else, then switched off.
+        on.setData(Qt.UserRole + 1, 2 if listed else 1 if auto else 0)
+        on.setToolTip("Switched off - not solved. Tick to switch it back on."
+                      if listed else
+                      f"Off in the last solve: {auto}. Untick to switch it "
+                      "off itself." if auto else
+                      "On - untick to switch it off for the solve.")
 
     def _value_col(self) -> int:
         return self._col["Voltage" if self.mode == "supply" else "Current"]
@@ -936,7 +967,11 @@ class _RolePage(QWidget):
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         """A value typed into the table: commit it through the form, so it
-        fills in and applies exactly as the form's own field does."""
+        fills in and applies exactly as the form's own field does. A click
+        on the On box switches the row off or on."""
+        if item.column() == self._col["On"]:
+            self._on_switch(item)
+            return
         if item.column() != self._value_col():
             return
         e = self.entry_by_id(self._id_at(item.row()))
@@ -952,6 +987,28 @@ class _RolePage(QWidget):
             self._update_buttons()
         self.editor.value.setText(text)
         self.editor._on_value()
+
+    def _on_switch(self, item: QTableWidgetItem) -> None:
+        """The On box of a row was clicked. Ticked: back on (its part-wide
+        key too, so U375#2 comes back even if U375 was listed). Unticked -
+        or a click on a half-ticked box, which Qt turns into a tick - off."""
+        e = self.entry_by_id(self._id_at(item.row()))
+        if e is None:
+            return
+        key = M.switch_key(e)
+        was_auto = item.data(Qt.UserRole + 1) == 1
+        if item.checkState() == Qt.Checked and not was_auto:
+            self.off.discard(key)
+            self.off.discard(key.split("#", 1)[0])
+        else:
+            self.off.add(key)
+        self.update_entry_row(e)
+        self.switched.emit()
+
+    def refresh_switches(self) -> None:
+        """Redraw every row's On box (the switched-off list changed)."""
+        for e in self.mine():
+            self.update_entry_row(e)
 
     def update_entry_row(self, e: M.Entry) -> None:
         r = self.row_of(e.directive.id)
@@ -1183,18 +1240,26 @@ class SourcesSinksPage(QWidget):
     locate = Signal(str)          # a free marker's directive id
     undo_requested = Signal()
     redo_requested = Signal()
+    switched = Signal()           # the switched-off list changed (off_keys)
 
-    def __init__(self, view, entries: list[M.Entry], parent=None) -> None:
+    def __init__(self, view, entries: list[M.Entry], parent=None, *,
+                 off=(), reasons: dict[str, str] | None = None) -> None:
         super().__init__(parent)
         self.view = view
         self.entries: list[M.Entry] = entries
+        # Switched-off keys (M.switch_key) and the last solve's reasons;
+        # both sub-tabs share these objects.
+        self.off: set[str] = {str(k).upper() for k in off}
+        self.reasons: dict[str, str] = dict(reasons or {})
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         # One row: the two sub-tabs, the (i) with what the page is for, and
         # Undo / Redo at the right - no paragraph over the table.
         self.tabs = _SubTabs()
-        self.supplies = _RolePage("supply", view, self.entries)
-        self.loads = _RolePage("load", view, self.entries)
+        self.supplies = _RolePage("supply", view, self.entries,
+                                  self.off, self.reasons)
+        self.loads = _RolePage("load", view, self.entries,
+                               self.off, self.reasons)
         self.tabs.addTab(self.supplies, "Sources && regulators")
         self.tabs.addTab(self.loads, "Sinks")
         head = self.tabs.header
@@ -1202,6 +1267,11 @@ class SourcesSinksPage(QWidget):
         head.addSpacing(2)
         head.addWidget(self.help_badge, 0, Qt.AlignVCenter)
         head.addStretch(1)
+        # "3 switched off · 2 more off with them": the On column's summary.
+        self.off_label = QLabel("")
+        self.off_label.setStyleSheet(f"QLabel {{ color: {_T()['fg_muted']}; }}")
+        head.addWidget(self.off_label, 0, Qt.AlignVCenter)
+        head.addSpacing(8)
         self.undo_btn = QPushButton("Undo")
         self.undo_btn.setToolTip("Undo the last change made on this tab (Ctrl+Z)")
         self.undo_btn.clicked.connect(self.undo_requested.emit)
@@ -1215,6 +1285,7 @@ class SourcesSinksPage(QWidget):
         for page in (self.supplies, self.loads):
             page.changed.connect(self._on_changed)
             page.locate.connect(self.locate.emit)
+            page.switched.connect(self._on_switched)
         lay.addWidget(self.tabs, 1)
         self.issues = QLabel("")
         self.issues.setAlignment(Qt.AlignLeft | Qt.AlignTop)
@@ -1227,9 +1298,47 @@ class SourcesSinksPage(QWidget):
         lay.addWidget(issues_box)
         self.last_issues: list[M.Issue] = []
         self.revalidate()
+        self._update_off_label()
 
     def pages(self) -> tuple[_RolePage, _RolePage]:
         return (self.supplies, self.loads)
+
+    # --- switched off ---------------------------------------------------------
+
+    def off_keys(self) -> list[str]:
+        """The switched-off list for the project, sorted."""
+        return sorted(self.off)
+
+    def set_switch_state(self, off, reasons: dict[str, str] | None) -> None:
+        """The project's list or the last solve's reasons changed elsewhere."""
+        self.off.clear()
+        self.off.update(str(k).upper() for k in off)
+        self.reasons.clear()
+        self.reasons.update(reasons or {})
+        for page in self.pages():
+            page.refresh_switches()
+        self._update_off_label()
+
+    def _on_switched(self) -> None:
+        self._update_off_label()
+        self.switched.emit()
+
+    def _update_off_label(self) -> None:
+        keys = [M.switch_key(e) for e in self.entries]
+        listed = sum(1 for k in keys if M.is_listed_off(k, self.off))
+        auto = sum(1 for k in keys
+                   if not M.is_listed_off(k, self.off) and k in self.reasons)
+        parts = []
+        if listed:
+            parts.append(f"{listed} switched off")
+        if auto:
+            parts.append(f"{auto} more off with them" if listed
+                         else f"{auto} off in the last solve")
+        self.off_label.setText(" · ".join(parts))
+        self.off_label.setToolTip(
+            "Untick a row's On box to leave it out of the solve. What it "
+            "feeds goes off with it; the counts of those are from the last "
+            "solve, so Solve to update them." if parts else "")
 
     def set_view(self, view) -> None:
         self.view = view

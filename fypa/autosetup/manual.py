@@ -69,6 +69,73 @@ class Entry:
         return f"{lock}{d.designator or '?'}  {kind}  {net}{val}"
 
 
+# --- switched off for the solve -------------------------------------------------
+
+
+def switch_key(entry: Entry) -> str:
+    """How the project's ``disabled_directives`` names this row: a schematic
+    row by its solve label (``U7``, ``U375#2``), a FYPA row by its id
+    (``EDIT_<id>``, which stays put when channel numbers shift)."""
+    from fypa.editor_directives import editor_switch_key
+
+    if entry.locked:
+        md = entry.schematic or {}
+        return str(md.get("label") or entry.directive.designator or "").upper()
+    return editor_switch_key(entry.directive.id)
+
+
+def off_reasons(metadata: dict | None) -> dict[str, str]:
+    """``{switch key: reason}`` for every directive the last solve had off,
+    keyed as :func:`switch_key` keys rows (editor directives turned back
+    from their solve label into ``EDIT_<id>``)."""
+    md = metadata or {}
+    key_of_label = {str(label).upper(): key for key, label in
+                    (md.get("editor_labels") or {}).items()}
+    out: dict[str, str] = {}
+    for d in md.get("directives") or ():
+        why = d.get("disabled_reason")
+        if not why:
+            continue
+        label = str(d.get("label") or d.get("designator") or "").upper()
+        if label:
+            out[key_of_label.get(label, label)] = str(why)
+    return out
+
+
+def switchable_parts(metadata: dict | None,
+                     names: dict[str, str] | None = None
+                     ) -> list[tuple[str, str, str]]:
+    """``(switch key, name, role)`` for every source, regulator and sink of
+    a solve, in its order - what a What-If can switch off. Editor
+    directives are keyed ``EDIT_<id>`` (from the metadata's
+    ``editor_labels``); ``names`` gives a free marker its name."""
+    md = metadata or {}
+    key_of_label = {str(label).upper(): key for key, label in
+                    (md.get("editor_labels") or {}).items()}
+    out: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for d in md.get("directives") or ():
+        role = d.get("role")
+        if role not in ("SOURCE", "SINK", "REGULATOR"):
+            continue
+        label = str(d.get("label") or d.get("designator") or "")
+        if not label:
+            continue
+        key = key_of_label.get(label.upper(), label.upper())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((key, (names or {}).get(key, label), role))
+    return out
+
+
+def is_listed_off(key: str, off: Collection[str]) -> bool:
+    """Whether the switched-off list names ``key``'s row: its own key, or
+    (a channel ``U375#2``) its whole part ``U375``."""
+    key = key.upper()
+    return key in off or key.split("#", 1)[0] in off
+
+
 def free_marker_where(d: EditorDirective, *, layer: bool = False) -> str:
     """Short location of a free marker: ``(34.2, 18.7)``, with the layer
     in front when ``layer`` is set (``Top Layer (34.2, 18.7) mm``)."""

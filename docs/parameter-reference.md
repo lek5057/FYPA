@@ -31,6 +31,11 @@ Optional two-terminal helpers (SOURCE / SINK):
 \* `PDN_P_NET` and `PDN_N_NET` are optional for `SERIES` on a 2-pin part - the
 tool auto-infers them from the component's pad connectivity.
 
+There is no parameter to switch a part off: that is done per solve in the
+viewer (the Sources & Sinks tab's **On** column, or a What-If), so a quick
+partial solve never changes the schematic. See
+[Switching parts off](user-guide/05-viewer-tour.md#switching-parts-off-for-a-quick-analysis).
+
 Add `PDN_ROLE` on the component (e.g. `PDN_ROLE=SOURCE`) and the required parameters for that role. 
 For 2-pin parts the tool can auto-infer `PDN_P_NET` /
 `PDN_N_NET` from connectivity; for ICs you'll need to set them explicitly.

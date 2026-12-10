@@ -34,7 +34,7 @@ and the solve can never disagree.
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Collection, Hashable
 from dataclasses import dataclass, field
 
 
@@ -108,12 +108,20 @@ class Rails:
         return {self.find(n) for n in nets if n not in self.returns}
 
 
-def analyse(items: list[Item]) -> tuple[dict[int, str], Rails]:
+def analyse(
+    items: list[Item], off: Collection[int] = (),
+) -> tuple[dict[int, str], Rails]:
     """``({index: reason}, rails)`` for every source / sink / regulator that
-    can carry no current. Series elements are never dropped."""
+    can carry no current. Series elements are never dropped.
+
+    ``off`` holds the indices of items the user switched off: they are left
+    out from the start (and not reported), so what they strand - the loads a
+    switched-off supply fed, the supply whose loads are all off - is dropped
+    by the same rules. Rails are still grouped with them in place, so
+    switching a part off never splits or joins a rail."""
     rails = Rails(items)
     active = {i for i, it in enumerate(items)
-              if it.kind in ("source", "sink", "regulator")}
+              if it.kind in ("source", "sink", "regulator")} - set(off)
     dropped: dict[int, str] = {}
     while True:
         # Supply side: rails a real source reaches, through regulators whose

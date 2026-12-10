@@ -273,12 +273,15 @@ class _SourcesSinksTabMixin:
             self._ss_placeholder_btn.setVisible(bool(state[1]))
             stack.setCurrentIndex(1)
             return
+        from fypa.autosetup import manual as M
         from fypa.viewer.sources_sinks_page import (
             SourcesSinksPage,
             entries_from_directives,
         )
 
         project = self._ensure_project()
+        off = list(getattr(project, "disabled_directives", None) or [])
+        reasons = M.off_reasons(self.metadata)
         rows = _dicts(project.editor_directives)
         if self._ss_synced is not None and rows != self._ss_synced:
             # Changed elsewhere: stepping back over it would undo it too.
@@ -292,8 +295,9 @@ class _SourcesSinksTabMixin:
                 page.deleteLater()
             entries = entries_from_directives(project.editor_directives,
                                               self.metadata, view)
-            page = SourcesSinksPage(view, entries)
+            page = SourcesSinksPage(view, entries, off=off, reasons=reasons)
             page.edited.connect(self._ss_on_edited)
+            page.switched.connect(self._ss_on_switched)
             page.locate.connect(self._ss_show_marker_on_board)
             page.undo_requested.connect(self._sources_sinks_undo)
             page.redo_requested.connect(lambda: self._sources_sinks_undo(redo=True))
@@ -302,6 +306,7 @@ class _SourcesSinksTabMixin:
             self._ss_page_base = base_key
         else:
             page.set_view(view)
+            page.set_switch_state(off, reasons)
             if rows != self._ss_synced:
                 page.set_entries(entries_from_directives(
                     project.editor_directives, self.metadata, view))
@@ -345,6 +350,40 @@ class _SourcesSinksTabMixin:
             self._ss_redo.clear()
             self._ss_project_changed()
         self._ss_after_validate(page.last_issues)
+
+    def _ss_on_switched(self) -> None:
+        """A row's On box: write the switched-off list into the project. It
+        needs a Solve (not a reload), like any setup change."""
+        page = self._ss_page
+        if not self._ss_alive(page):
+            return
+        project = self._ensure_project()
+        project.disabled_directives = page.off_keys()
+        self._ss_project_changed()
+
+    def _set_switched_off(self, keys, off: bool) -> bool:
+        """Switch parts off (or back on) for the solve from outside the tab:
+        the Board form's Include in solve box, a box selection. ``keys`` as
+        :func:`fypa.autosetup.manual.switch_key` gives them. Switching a
+        channel back on also drops its part-wide key. True if it changed."""
+        project = self._ensure_project()
+        before = sorted({str(k).upper() for k in
+                         (getattr(project, "disabled_directives", None) or [])})
+        cur = set(before)
+        for k in keys:
+            k = str(k).upper()
+            if off:
+                cur.add(k)
+            else:
+                cur.discard(k)
+                cur.discard(k.split("#", 1)[0])
+        after = sorted(cur)
+        if after == before:
+            return False
+        project.disabled_directives = after
+        # Not _ss_project_changed: the tab must pick this up too.
+        self._topology_directives_changed()
+        return True
 
     def _ss_project_changed(self) -> None:
         """Refresh everything that shows the setup, as a Topology edit does,

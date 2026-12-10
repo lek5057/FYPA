@@ -432,6 +432,14 @@ one set of properties that applies across different roles, so offering
 a form would only invite a wrong edit. Drag a box round sinks alone, or
 click a single object to edit it.
 
+Any box selection that holds sources, regulators or sinks also gets
+**Switch off** and **Switch on**, which leave the selected parts out of
+the solve (or put them back) at once - like the **On** column on the
+Sources & Sinks tab. A single part's form has an **Include in solve**
+box for the same thing. Off parts are drawn grey; see
+[Switching parts off](05-viewer-tour.md#switching-parts-off-for-a-quick-analysis)
+for what goes off with them.
+
 ## 2.7 Re-solving and saving
 
 Editor edits do not run the solver themselves - they queue up changes

@@ -9,6 +9,7 @@ from fypa.gl_mesh_viewer import MarkerGroup
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QHBoxLayout,
@@ -467,6 +468,12 @@ class _EditorFormMixin:
             f" padding: 6px; background-color: {t['bg_alt']}; }}"
         )
         lay.addWidget(box)
+        self._build_include_in_solve(lay, [
+            (str(d.get("label") or d.get("designator") or "").upper(),
+             str(d.get("label") or d.get("designator") or "?"))
+            for d in directives
+            if d.get("role") in ("SOURCE", "SINK", "REGULATOR")
+            and (d.get("label") or d.get("designator"))])
         note = QLabel(
             "This rail is set up in the schematic. Unlock it to "
             "override these values in FYPA for a re-solve."
@@ -486,6 +493,34 @@ class _EditorFormMixin:
             )
             unlock.clicked.connect(self._on_editor_unlock)
             lay.addWidget(unlock)
+
+    def _build_include_in_solve(self, lay, rows: list[tuple[str, str]]) -> None:
+        """An Include in solve box per ``(switch key, label)``: unticked, the
+        part is switched off for the solve (what it feeds goes off with it).
+        Acts at once, like the Sources & Sinks tab's On column - no Apply."""
+        from fypa.autosetup.manual import is_listed_off, off_reasons
+
+        project = self._project
+        off = {str(k).upper() for k in (
+            getattr(project, "disabled_directives", None) or [])}
+        reasons = off_reasons(getattr(self, "metadata", None))
+        for key, label in rows:
+            text = ("Include in solve" if len(rows) == 1
+                    else f"Include {label} in solve")
+            box = QCheckBox(text)
+            listed = is_listed_off(key, off)
+            box.setChecked(not listed)
+            auto = None if listed else reasons.get(key.upper())
+            box.setToolTip(
+                f"On here, but off in the last solve: {auto}." if auto else
+                "Untick to switch it off for a quick analysis: what it feeds "
+                "goes off with it, and a rail with nothing left on is left "
+                "out of the mesh. Press Solve to see the result.")
+            if auto:
+                box.setText(text + "  (off in the last solve)")
+            box.toggled.connect(
+                lambda on, k=key: self._set_switched_off([k], not on))
+            lay.addWidget(box)
 
     def _unlockable_schematic_directive(self, sel: dict) -> dict | None:
         """The first SOURCE / SINK / SERIES / REGULATOR schematic directive
@@ -910,6 +945,13 @@ class _EditorFormMixin:
             name_form.addRow("Name", self._ef_name)
             lay.addLayout(name_form)
             self._build_free_marker_location(lay, existing)
+
+        if existing is not None and existing.role in (
+                "SOURCE", "SINK", "REGULATOR"):
+            from fypa.editor_directives import editor_switch_key
+            self._build_include_in_solve(
+                lay, [(editor_switch_key(existing.id),
+                       existing.designator or existing.name or "marker")])
 
         # A component carrying PDN_* directives in the Altium schematic is
         # shown read-only with an Unlock button - until the user unlocks it

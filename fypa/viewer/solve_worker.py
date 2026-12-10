@@ -356,6 +356,7 @@ class _SolveWorker(QThread):
                   load_only: bool = False,
                   adaptive_regulator_gain: bool = False,
                   no_auto_bridge: set[str] | None = None,
+                  disabled_directives: set[str] | None = None,
                   pdn_json: Path | None = None,
                   pdn_corner: str = "typ",
                   auto_series_max_ohm: float | None = None,
@@ -410,6 +411,12 @@ class _SolveWorker(QThread):
         # path: the auto-bridge and the net merge it triggers both happen
         # while annotations are parsed, before editor directives exist.
         self._no_auto_bridge = set(no_auto_bridge or ())
+        # Sources / regulators / sinks switched off for this solve (project
+        # disabled_directives, plus a What-If's own). Unlike the opt-out
+        # above it acts in build_problem, so it is just set on the loaded
+        # project before the solve - no reload.
+        from fypa.altium.loader import normalise_off_labels
+        self._disabled = normalise_off_labels(disabled_directives)
         # Low-value resistor auto-SERIES limit (Bridges tab). Same path and
         # same reason as the opt-out above; None = FYPA's default.
         if auto_series_max_ohm is None:
@@ -879,7 +886,8 @@ class _SolveWorker(QThread):
                     and pcbdoc_resolved is not None
                     and not self._stackup_overrides
                     and not self._sink_overrides
-                    and not self._editor_directives):
+                    and not self._editor_directives
+                    and not self._disabled):
                 self.stage_changed.emit(
                     f"Checking solve cache for {self._prjpcb_path.name}…"
                 )
@@ -1193,6 +1201,22 @@ class _SolveWorker(QThread):
                         "Editor directive not applied: %s", w,
                     )
 
+            # Parts switched off for this solve. Set every time (empty
+            # included): the viewer hands the same LoadedProject back for
+            # each Solve, and build_problem reconciles from this.
+            # Editor rows are listed as EDIT_<id>; turn them into the labels
+            # apply_editor_directives just gave them (it ran only if there
+            # are editor directives - otherwise a reused LoadedProject may
+            # still hold the last solve's map).
+            from fypa.editor_directives import resolve_switch_keys
+            if not self._editor_directives:
+                loaded.editor_labels = {}
+            loaded.disabled_labels = resolve_switch_keys(
+                self._disabled, getattr(loaded, "editor_labels", None))
+            if self._disabled:
+                self.stage_changed.emit(
+                    f"Switching off {len(self._disabled)} part(s)…")
+
             # is_solveable check runs HERE - after editor directives + copper
             # names + overrides have been applied. A Gerber-sourced project
             # starts with zero schematic directives; an Altium project may also
@@ -1231,7 +1255,8 @@ class _SolveWorker(QThread):
                     and bool((self._editor_directives
                               and self._restore_report is None)
                              or self._stackup_overrides
-                             or self._sink_overrides)
+                             or self._sink_overrides
+                             or self._disabled)
                 )
                 recoverable_no_source = (
                     bool(loaded.extracted.enabled_copper_layer_ids())
@@ -1336,10 +1361,12 @@ class _SolveWorker(QThread):
                     # its hash; any others make the solve unrepeatable.
                     or (self._editor_directives
                         and self._restore_report is None)
+                    or self._disabled
                     or self._adaptive_regulator_gain):
                 _cache_log.info(
                     "Solve cache NOT written: stackup/sink overrides, "
-                    "editor directives, or adaptive SMPS gain are active; "
+                    "editor directives, parts switched off, or adaptive "
+                    "SMPS gain are active; "
                     "cached solve would diverge from the on-disk project.",
                 )
             else:
