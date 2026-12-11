@@ -217,6 +217,11 @@ def collect_design_issues(metadata: dict | None, *,
             f"tab names the layer; fix the geometry {fix_where}, then reload "
             "the design.")
 
+    if metadata.get("solve_failed"):
+        add(ERROR, "solve-failed", "Solve failed",
+            str(metadata.get("solve_error") or "The solve failed.")
+            + " The board is shown without results.")
+
     for msg in metadata.get("annotation_errors") or []:
         add(ERROR, "directive-skipped", "Directive skipped", msg)
     for msg in metadata.get("connectivity_breaks") or []:

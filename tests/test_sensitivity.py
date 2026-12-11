@@ -12,6 +12,7 @@ import dataclasses
 
 import numpy as np
 import pytest
+import scipy.sparse
 from shapely.geometry import MultiPolygon, Point, box
 
 from pdnsolver import problem as P
@@ -284,3 +285,106 @@ def test_adjoints_pardiso_misses_share_one_superlu(regulator, monkeypatch):
     assert len(splu) == 1               # all missed loads together
     assert len(robust) == 1             # the forward solve only
     _same_adjoints(sol, alt, prob)
+
+
+class _TransposeMisses:
+    """A SuperLU factor whose transposed solve is inaccurate - what the
+    forward factorisation applied as ``trans="T"`` did on a 30° board mesh."""
+
+    def __init__(self, lu):
+        self.lu = lu
+
+    def solve(self, b, trans="N"):
+        if trans == "T":
+            return np.full(np.shape(b), 1.0e3)
+        return self.lu.solve(b, trans=trans)
+
+
+@pytest.mark.parametrize("regulator", [False, True])
+def test_forward_factor_missing_the_transpose_gets_one_fresh_superlu(
+        regulator, monkeypatch):
+    """The forward SuperLU factor misses the transposed solves: ONE SuperLU
+    factorisation of the transpose is made and re-used by every later batch
+    (no PARDISO retry, no per-load iterative fallback)."""
+    if not S._HAVE_PARDISO:
+        pytest.skip("PARDISO not available")
+    sol, prob, _ = _solve(regulator=regulator)
+    _count(monkeypatch, "_pardiso_solve_sym")      # forward PARDISO fails
+    unsym = _count(monkeypatch, "_pardiso_solve_unsym")
+    calls = []
+    real = S.scipy.sparse.linalg.splu
+
+    def splu(A, *a, **k):
+        calls.append(A.shape)
+        lu = real(A, *a, **k)
+        return _TransposeMisses(lu) if len(calls) == 1 else lu
+    monkeypatch.setattr(S.scipy.sparse.linalg, "splu", splu)
+    monkeypatch.setattr(S, "_ADJOINT_BATCH", 1)    # two batches, two loads
+    robust = []
+    real_robust = S._solve_robust
+
+    def counted(*a, **k):
+        robust.append(1)
+        return real_robust(*a, **k)
+    monkeypatch.setattr(S, "_solve_robust", counted)
+    alt, _, _ = _solve(regulator=regulator)
+    assert len(calls) == 2              # forward + one transpose, both batches
+    assert len(unsym) == 1              # the forward attempt only
+    assert len(robust) == 1             # the forward solve only
+    _same_adjoints(sol, alt, prob)
+
+
+def test_board_sized_system_keeps_the_direct_answer(monkeypatch, caplog):
+    """Every direct method misses on a system too big for the iterative
+    stages: keep the best direct answer, don't start a hopeless iteration
+    per load (the 30° board log: "best was none, residual=inf")."""
+    if not S._HAVE_PARDISO:
+        pytest.skip("PARDISO not available")
+    G = np.zeros((5, 2))
+    G[0, 0] = G[1, 1] = 1.0
+    G[2, 0] = G[3, 1] = -1.0
+    L = scipy.sparse.random(5, 5, density=0.6, random_state=1,
+                            format="csc") + scipy.sparse.eye(5, format="csc")
+
+    class Bad:
+        def solve(self, b, trans="N"):
+            return np.full(np.shape(b), 1.0e3)
+    monkeypatch.setattr(S.scipy.sparse.linalg, "splu", lambda A, *a, **k: Bad())
+    monkeypatch.setattr(S, "_MINRES_MAX_DOF", 1)
+    monkeypatch.setattr(S, "_solve_robust", lambda *a, **k: pytest.fail(
+        "iterative fallback started on a board-sized system"))
+    with caplog.at_level("WARNING"):
+        lam = S._solve_transposed_multi(
+            L.tocsc(), G, False, forward={"method": "superlu",
+                                          "failed": {"pardiso"},
+                                          "lu": Bad()})
+    assert lam.shape == G.shape
+    assert "keeping the best direct answer" in caplog.text
+
+
+def test_failed_main_solve_skips_the_sensitivity_solves(monkeypatch, caplog):
+    """Every direct method misses the main solve (PARDISO and SuperLU both
+    return garbage): no adjoint solve is attempted, and the Fixes tab gets
+    nothing rather than a ranking against wrong voltages. (Out of memory
+    fails the solve instead - tests/test_solve_out_of_memory.py.)"""
+    if not S._HAVE_PARDISO:
+        pytest.skip("PARDISO not available")
+    _count(monkeypatch, "_pardiso_solve_sym")
+    _count(monkeypatch, "_pardiso_solve_unsym")
+    calls = []
+
+    class Bad:
+        def solve(self, b, trans="N"):
+            return np.full(np.shape(b), 1.0e3)
+
+    def splu(A, *a, **k):
+        calls.append(A.shape)
+        return Bad()
+    monkeypatch.setattr(S.scipy.sparse.linalg, "splu", splu)
+    monkeypatch.setattr(S, "_MINRES_MAX_DOF", 1)   # board-sized: no iteration
+    with caplog.at_level("WARNING"):
+        with pytest.warns(S.SolverWarning):
+            sol, _, _ = _solve(regulator=True)
+    assert len(calls) == 1              # the main solve's attempt only
+    assert sol.sensitivity == {}
+    assert "Skipping the 2 copper-sensitivity solve(s)" in caplog.text

@@ -743,6 +743,98 @@ class SolveCancelled(Exception):
     ``RuntimeError`` leaking out of :func:`solve`."""
 
 
+class SolverOutOfMemory(MemoryError):
+    """Raised when the linear solve ran out of memory and no direct method
+    gave a usable answer.
+
+    The solve fails rather than handing back a near-singular "best effort"
+    vector, whose voltages would look like results but be meaningless.
+    Subclasses :class:`MemoryError` so every ``except MemoryError`` treats it
+    the same way."""
+
+
+# PARDISO's "not enough memory" error code (pypardiso raises it as a
+# PyPardisoError carrying the code in ``.value``).
+_PARDISO_ERR_NO_MEMORY = -2
+
+
+def _is_out_of_memory(exc: BaseException) -> bool:
+    """True when ``exc`` means the machine ran out of memory: a
+    :class:`MemoryError` (SuperLU, numpy) or PARDISO error -2."""
+    if isinstance(exc, MemoryError):
+        return True
+    return getattr(exc, "value", None) == _PARDISO_ERR_NO_MEMORY and (
+        type(exc).__name__ == "PyPardisoError")
+
+
+# A memory error with at least this share of physical memory still free was
+# not the machine running out: SuperLU (32-bit indices in scipy's build)
+# reports "Not enough memory" when its factor would pass ~2.1 billion
+# entries, however much memory is free.
+_FREE_SHARE_NOT_OUT_OF_MEMORY = 0.25
+
+
+def _memory_status() -> tuple[int, int] | None:
+    """``(available, total)`` physical memory in bytes, or ``None`` when it
+    cannot be read. Windows: GlobalMemoryStatusEx; Linux: /proc/meminfo."""
+    try:
+        if os.name == "nt":
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = _MemStatus()
+            st.dwLength = ctypes.sizeof(_MemStatus)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(  # type: ignore[attr-defined]
+                    ctypes.byref(st)):
+                return None
+            return int(st.ullAvailPhys), int(st.ullTotalPhys)
+        info = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                info[key] = int(rest.split()[0]) * 1024
+        return info["MemAvailable"], info["MemTotal"]
+    except Exception:  # noqa: BLE001 - only refines a message
+        return None
+
+
+def _out_of_memory_text(
+    n: int, nnz: int, failed: list[str], others: list[str],
+    best_res: float, abs_tol: float, memory: tuple[int, int] | None,
+) -> str:
+    """The :class:`SolverOutOfMemory` message. ``memory`` is
+    :func:`_memory_status` taken just after the first memory error: with
+    plenty free, the system was too big for SuperLU rather than for the
+    machine, and the advice says so."""
+    size = f"{n:,} unknowns, {nnz:,} matrix entries"
+    rest = (f"; {', '.join(others)} gave no usable answer (best residual "
+            f"{best_res:.3g}, needed {abs_tol:.3g})" if others else "")
+    if (memory is not None and failed == ["superlu"]
+            and memory[0] >= _FREE_SHARE_NOT_OUT_OF_MEMORY * memory[1]):
+        gb = 1024 ** 3
+        return (
+            f"The linear solve failed ({size}). SuperLU reported that it ran "
+            f"out of memory, but {memory[0] / gb:.0f} of {memory[1] / gb:.0f}"
+            " GB was still free: the system is too large for SuperLU, whose "
+            "factor is limited to about 2.1 billion entries, so more memory "
+            f"would not help{rest}. Coarsen the mesh (a lower Mesh minimum "
+            "angle or a larger Mesh maximum edge size in Settings), or switch "
+            "off rails you don't need, then solve again.")
+    return (
+        f"The linear solve ran out of memory ({size}). "
+        f"{' and '.join(failed)} could not get enough memory{rest}. Close "
+        "other programs, coarsen the mesh (a lower Mesh minimum angle or a "
+        "larger Mesh maximum edge size in Settings), or switch off rails you "
+        "don't need, then solve again.")
+
+
 # How long an idle worker pool is kept alive between solves. On Windows the
 # ``spawn`` start method re-imports numpy / shapely / triangle in every
 # worker, measured at ~1.3 s of a ~2 s meshing stage - paid again on every
@@ -3866,16 +3958,23 @@ def _solve_robust(
     best_v: np.ndarray | None = None
     best_res = math.inf
     best_method = "none"
+    out_of_memory: list[str] = []   # direct methods that ran out of memory
+    memory_at_failure: tuple[int, int] | None = None
     for label, run in attempts:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")  # singular-matrix notices
                 v = run()
         except Exception as e:
-            log.warning("Direct solve (%s) raised (%s) - trying next method.",
-                        label, e)
+            if _is_out_of_memory(e):
+                if not out_of_memory:
+                    memory_at_failure = _memory_status()
+                out_of_memory.append(label)
+            log.warning("Direct solve (%s) raised (%s: %s) - trying next "
+                        "method.", label, type(e).__name__, e)
             if record is not None:
                 record["failed"].add(label)
+            superlu.clear()
             continue
         residual_norm = _residual(v)
         if residual_norm <= abs_tol:
@@ -3900,6 +3999,16 @@ def _solve_robust(
             best_v, best_res, best_method = v, residual_norm, label
 
     # --- Every direct solve failed ---------------------------------------
+    # A method that ran out of memory never got to try, so the best answer
+    # left is from a method that already failed on this matrix: fail the
+    # solve instead of showing its voltages as results.
+    if out_of_memory:
+        best_v = None   # free it before the caller packages the failure
+        others = [a[0] for a in attempts if a[0] not in out_of_memory]
+        raise SolverOutOfMemory(_out_of_memory_text(
+            L_csc.shape[0], L_csc.nnz, out_of_memory, others, best_res,
+            abs_tol, memory_at_failure))
+
     log.warning(
         "All direct solves failed (best was %s, residual=%.4g >> tol=%.4g, "
         "||r||=%.4g). The matrix is near-singular - the factorisation has "
@@ -4097,79 +4206,112 @@ def _solve_transposed_multi(
 ) -> np.ndarray:
     """Solve ``Lᵀ·Λ = G`` for every column of ``G`` - the adjoint systems.
 
-    ``forward`` is the forward solve's ``record`` (see :func:`_solve_robust`)
-    and decides the method, so no factorisation is repeated and no method
-    that already failed on this matrix is tried again:
+    ``forward`` is the forward solve's ``record`` (see :func:`_solve_robust`).
+    It decides the method, so PARDISO is never re-run once it has failed and
+    no factorisation is repeated; it also carries state between the batches
+    of one solve (``"lu_t"``, ``"adjoint_failed"``). In order:
 
-    * SuperLU solved the forward system: its factorisation solves ``Lᵀ``
-      directly (``trans="T"``), all columns at once - no new factorisation.
-    * PARDISO solved it: one PARDISO call for all columns. A symmetric ``L``
-      is its own transpose, so the symmetric path re-uses the cached
-      factorisation; an unsymmetric ``L`` (regulators) costs one
-      factorisation of ``Lᵀ``, shared by every column.
+    1. A SuperLU factorisation of ``Lᵀ`` made by an earlier batch.
+    2. Else the forward solve's own SuperLU factorisation, applied
+       transposed (``trans="T"``) - no new factorisation.
+    3. Else, when PARDISO solved the forward system, one PARDISO call for
+       all columns (symmetric: the cached factorisation; unsymmetric: one
+       factorisation of ``Lᵀ``).
 
     Columns that miss the tolerance get ONE SuperLU factorisation of ``Lᵀ``
-    between them (unless SuperLU was what just failed); only a column still
-    failing after that goes on to :func:`_solve_robust`'s iterative stages,
-    with every direct method that failed here skipped.
+    itself, kept for the later batches. It pivots differently from the
+    forward factorisation applied transposed, so it can succeed where that
+    missed. A column still missing after that goes to the iterative stages
+    of :func:`_solve_robust` only when the system is small enough for them
+    to converge; on a board-sized system the best direct answer is kept.
     """
     A = L_csc if symmetric else L_csc.T.tocsc()
     tol = np.maximum(_DIRECT_SOLVE_ABS_TOL_FLOOR,
                      _DIRECT_SOLVE_REL_TOL * np.linalg.norm(G, axis=0))
-    forward = forward or {}
-    failed = set(forward.get("failed") or ())
+    if forward is None:
+        forward = {}
+    failed = (set(forward.get("failed") or ())
+              | set(forward.get("adjoint_failed") or ()))
+    lu_t = forward.get("lu_t")
     lu = forward.get("lu")
-    tried: set[str] = set()
+    tried = ""
     lam: np.ndarray | None = None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # singular-matrix notices
-            if lu is not None:
-                tried.add("superlu")
+            if lu_t is not None:
+                tried = "SuperLU of the transpose"
+                lam = lu_t.solve(np.asarray(G, dtype=DTYPE))
+            elif lu is not None:
+                tried = "the forward SuperLU factorisation"
                 lam = lu.solve(np.asarray(G, dtype=DTYPE), trans="T")
             elif _HAVE_PARDISO and forward.get("method") != "superlu":
                 sym = symmetric and "pardiso-sym" not in failed
                 label = "pardiso-sym" if sym else "pardiso"
                 if label not in failed:
-                    tried.add(label)
+                    tried = label
                     _configure_mkl_threads()
                     lam = (_pardiso_solve_sym(A, G) if sym
                            else _pardiso_solve_unsym(A, G))
     except Exception as e:
-        log.warning("Batched adjoint solve (%s) raised (%s).",
-                    "/".join(sorted(tried)), e)
+        log.warning("Batched adjoint solve (%s) raised (%s).", tried, e)
     if lam is None:
         lam = np.zeros_like(G)
         bad = np.arange(G.shape[1])
     else:
         lam = np.asarray(lam, dtype=DTYPE).reshape(G.shape)
         bad = np.flatnonzero(np.linalg.norm(A @ lam - G, axis=0) > tol)
-    if bad.size and "superlu" not in tried | failed:
+    adjoint_failed = forward.setdefault("adjoint_failed", set())
+    if bad.size and lu_t is None and "superlu-t" not in adjoint_failed:
         if tried:
             log.warning(
                 "Copper-sensitivity solve (%s) missed the tolerance for %d of "
-                "%d load(s); solving those with one SuperLU factorisation.",
-                "/".join(sorted(tried)), bad.size, G.shape[1])
-        tried.add("superlu")
+                "%d load(s); factorising the transposed matrix once with "
+                "SuperLU for those and every later batch.",
+                tried, bad.size, G.shape[1])
+        if tried.startswith("pardiso"):
+            adjoint_failed.add(tried)
+        # The forward factorisation is no use from here on: free it before
+        # making the new one, so the two are never held at once.
+        forward.pop("lu", None)
+        lu = None
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                sub = scipy.sparse.linalg.splu(A).solve(
-                    np.ascontiguousarray(G[:, bad]))
+                lu_t = scipy.sparse.linalg.splu(A)
+                forward["lu_t"] = lu_t
+                sub = lu_t.solve(np.ascontiguousarray(G[:, bad]))
             lam[:, bad] = np.asarray(sub, dtype=DTYPE).reshape(
                 G.shape[0], bad.size)
             bad = bad[np.linalg.norm(A @ lam[:, bad] - G[:, bad], axis=0)
                       > tol[bad]]
         except Exception as e:
-            log.warning("SuperLU adjoint solve raised (%s).", e)
-    if bad.size:
+            # Not retried by the later batches: it would fail the same way
+            # (typically out of memory).
+            adjoint_failed.add("superlu-t")
+            log.warning("SuperLU adjoint solve raised (%s: %s).",
+                        type(e).__name__, e)
+    if not bad.size:
+        return lam
+    if A.shape[0] > _MINRES_MAX_DOF:
+        # The iterative stages cannot converge at this size (see
+        # _MINRES_MAX_DOF): keep the direct answers rather than spend
+        # minutes per load reaching the same result.
+        res = np.linalg.norm(A @ lam[:, bad] - G[:, bad], axis=0)
         log.warning(
-            "%d copper-sensitivity solve(s) failed every direct method; "
-            "trying the iterative fallback for each.", bad.size)
+            "%d copper-sensitivity solve(s) missed the tolerance with every "
+            "direct method (worst residual %.3g, tol %.3g); keeping the best "
+            "direct answer - the Fixes ranking for those loads is approximate.",
+            bad.size, float(res.max()), float(tol[bad].max()))
+        return lam
+    log.warning(
+        "%d copper-sensitivity solve(s) missed the tolerance with every "
+        "direct method; trying the iterative fallback for each.", bad.size)
     for j in bad:
         lam[:, j], *_ = _solve_robust(
             A, np.ascontiguousarray(G[:, j]), symmetric=symmetric,
-            row_describer=row_describer, skip=tried | failed,
+            row_describer=row_describer,
+            skip=("pardiso-sym", "pardiso", "superlu"),
         )
     return lam
 
@@ -4760,6 +4902,17 @@ def solve(prob: problem.Problem,
         if i_f is None or i_t is None or i_f == i_t:
             continue  # its network was dropped (dead terminal)
         targets.append((key, elem, i_f, i_t))
+    # The adjoints rank copper against the solved voltages: when the main
+    # solve missed its tolerance they mean nothing, and their solves would
+    # only fail the same way (or exhaust memory) again.
+    forward_tol = max(_DIRECT_SOLVE_ABS_TOL_FLOOR,
+                      _DIRECT_SOLVE_REL_TOL * float(np.linalg.norm(r_solve)))
+    if targets and residual_norm > forward_tol:
+        log.warning(
+            "Skipping the %d copper-sensitivity solve(s): the main solve did "
+            "not reach tolerance, so the Fixes tab would rank copper against "
+            "wrong voltages.", len(targets))
+        targets = []
     if targets:
         _t0 = time.monotonic()
         log.info("Solving %d adjoint system(s) for copper sensitivity",

@@ -1008,8 +1008,8 @@ class _UiBuildMixin:
         has_results = self._has_solve_results()
         stale = has_results and bool(getattr(self, "_solve_stale", False))
         if not has_results:
-            failed = bool(
-                (getattr(self, "metadata", None) or {}).get("mesh_failed"))
+            _md = getattr(self, "metadata", None) or {}
+            failed = bool(_md.get("mesh_failed") or _md.get("solve_failed"))
             caption = (("RESULTS - SOLVE FAILED", "err") if failed
                        else ("RESULTS - NOT SOLVED YET", "dim"))
         elif stale:

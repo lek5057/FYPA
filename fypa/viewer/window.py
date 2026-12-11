@@ -10,6 +10,7 @@ from fypa.gl_mesh_viewer import _install_default_surface_format, GLMeshViewer
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
 
+from fypa.solve_failure import solve_error, solve_failed
 from fypa.viewer.assets import _load_app_icon
 from fypa.viewer.copper_pick import _CopperPickMixin
 from fypa.viewer.design_fetch import _DesignFetchMixin
@@ -982,7 +983,14 @@ class PdnViewer(
 
             # The Design issues panel takes what was skipped, left out or
             # can't be trusted, and one pop-up says so when something is
-            # new (fypa.viewer.issues_panel).
+            # new (fypa.viewer.issues_panel). A failed solve is always
+            # reported, even when the same failure was reported before.
+            failed_solve = solve_error(metadata) if solve_failed(metadata) \
+                else ""
+            if failed_solve:
+                self._issues_announced = frozenset(
+                    k for k in getattr(self, "_issues_announced", frozenset())
+                    if k[1] != "solve-failed")
             self._refresh_design_issues(announce=True,
                                         new_design=project_swap)
             # Last, so a wizard picked in the setup chooser doesn't open
@@ -1017,11 +1025,16 @@ class PdnViewer(
                     status_done = "Import complete."
                 else:
                     status_done = "Solve complete."
-            self._settings_status_label.setText(
-                f"<span style='color:{_T()['ok']};'>"
-                f"{_esc(status_done)}"
-                "</span>"
-            )
+            if failed_solve:
+                self._settings_status_label.setText(
+                    f"<span style='color:{_T()['err']};'>Solve failed: "
+                    f"{_esc(failed_solve)}</span>")
+            else:
+                self._settings_status_label.setText(
+                    f"<span style='color:{_T()['ok']};'>"
+                    f"{_esc(status_done)}"
+                    "</span>"
+                )
             # The new solution's objects would otherwise trigger a multi-
             # second full GC on the user's first interaction (typically the
             # first rail toggle) - take it now. See fypa.viewer.heap.

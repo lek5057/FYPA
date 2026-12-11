@@ -224,6 +224,10 @@ class _NodesTabMixin:
 
         if self._has_solve_results():
             return None
+        if (getattr(self, "metadata", None) or {}).get("solve_failed"):
+            return ("The last solve ran out of memory",
+                    "See the Messages tab for what to change. Solve again "
+                    f"to show {shows}.", None)
         if (getattr(self, "metadata", None) or {}).get("mesh_failed"):
             return ("The last solve failed to mesh",
                     "See the Messages tab for the copper it couldn't mesh. "

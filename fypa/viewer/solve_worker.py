@@ -16,6 +16,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from fypa.solve_failure import (
+    SOLVE_ERROR, SOLVE_FAILED, out_of_memory_message,
+)
 from fypa.viewer.prefs import load_solve_in_subprocess
 from fypa.viewer.session import _retire_thread
 
@@ -668,6 +671,27 @@ class _SolveWorker(QThread):
         meshed on this path, so there is no mesher run or via segmentation to
         record, and inventing values would misreport the Properties tab.
         """
+        stub_solution, metadata = self._package_stub(
+            loaded, _timer, needs_directives=needs_directives,
+            stage_message=stage_message,
+            stub_pieces_by_pair=stub_pieces_by_pair,
+            per_net_layers=per_net_layers)
+        _timer.log_breakdown()
+        record_stackup_overrides(metadata, pristine_loaded,
+                                 self._stackup_overrides)
+        self._attach_restore_report(metadata)
+        self.finished_ok.emit(stub_solution, metadata, pristine_loaded)
+
+    def _package_stub(
+        self, loaded, _timer,
+        *, needs_directives: bool = False,
+        stage_message: str | None = None,
+        stub_pieces_by_pair=None,
+        per_net_layers=None,
+    ) -> tuple:
+        """Build the copper-only ``(stub LeanSolution, metadata)`` pair for
+        :meth:`_emit_stub_and_finish` and for a solve that ran out of
+        memory."""
         from fypa.altium.loader import build_solve_metadata
 
         if stage_message is not None:
@@ -717,11 +741,7 @@ class _SolveWorker(QThread):
                 per_net_layers=per_net_layers,
                 stub_pieces_by_pair=stub_pieces_by_pair,
             )
-        _timer.log_breakdown()
-        record_stackup_overrides(metadata, pristine_loaded,
-                                 self._stackup_overrides)
-        self._attach_restore_report(metadata)
-        self.finished_ok.emit(stub_solution, metadata, pristine_loaded)
+        return stub_solution, metadata
 
     def _restore_saved_setup(self, loaded) -> None:
         """Match the saved setup against ``loaded`` (the pristine design) and
@@ -1351,6 +1371,11 @@ class _SolveWorker(QThread):
                     "Solve cache NOT written: meshing failed "
                     "(stub only).",
                 )
+            elif (metadata or {}).get(SOLVE_FAILED):
+                _cache_log.info(
+                    "Solve cache NOT written: the solve ran out of memory "
+                    "(copper view only).",
+                )
             elif not self._write_solve_cache:
                 _cache_log.info(
                     "Solve cache NOT written: What-If solve (the cache "
@@ -1495,6 +1520,7 @@ class _SolveWorker(QThread):
                 loaded, self._per_net_geometry_key(loaded),
                 read_cache=self._use_design_cache,
                 write_cache=self._write_solve_cache)
+        out_of_memory: str | None = None
         with _timer.stage("Mesh + solve"):
             try:
                 (padne_solution, problem, via_segment_records,
@@ -1551,9 +1577,20 @@ class _SolveWorker(QThread):
                 # landing in "(other / untimed)"), and emits with
                 # pristine_loaded.
                 return stub, fail_md
+            except MemoryError as oom:
+                # Out of memory in the solve: keep only the message. The
+                # traceback pins the solver's frames (the matrix and any
+                # factorisation), which must be freed before the copper view
+                # is built below, outside this handler.
+                out_of_memory = out_of_memory_message(oom)
+                logging.getLogger(__name__).error(
+                    "Solve failed: %s", out_of_memory, exc_info=True)
             finally:
                 _solver_log.removeHandler(_substage_handler)
                 _mesh_log.removeHandler(_substage_handler)
+        if out_of_memory is not None:
+            return self._package_out_of_memory(
+                loaded, prebuilt_layers, _timer, out_of_memory)
         si = padne_solution.solver_info
         _log_post = logging.getLogger(__name__)
         _log_post.info(
@@ -1595,6 +1632,41 @@ class _SolveWorker(QThread):
         finally:
             self._in_python_packaging = False
         return new_solution, metadata
+
+    def _package_out_of_memory(self, loaded, per_net_layers, _timer,
+                               message: str):
+        """The solve ran out of memory: return the copper-only view, marked
+        ``solve_failed`` with ``message`` as ``solve_error``, so the viewer
+        shows the board unsolved and reports the failure.
+
+        If even that cannot get the memory, raise again so ``run`` reports the
+        failure through ``failed``."""
+        import gc
+
+        from pdnsolver.solver import SolverOutOfMemory
+
+        gc.collect()   # the solver's matrices are unreachable now
+        if self._cancel_requested():
+            return None
+        self._in_python_packaging = True
+        try:
+            with _timer.stage("Package out-of-memory failure"):
+                stub, metadata = self._package_stub(
+                    loaded, _timer, per_net_layers=per_net_layers,
+                    stage_message="Solve ran out of memory - opening the "
+                                  "copper view…")
+        except MemoryError:
+            logging.getLogger(__name__).error(
+                "Not enough memory to open the copper view after the solve "
+                "ran out of memory - reporting the error only.")
+            raise SolverOutOfMemory(message) from None
+        finally:
+            self._in_python_packaging = False
+        if self._cancel_requested():
+            return None
+        metadata[SOLVE_FAILED] = True
+        metadata[SOLVE_ERROR] = message
+        return stub, metadata
 
     def _solve_and_package_subprocess(self, loaded, mesher_config, _timer,
                                       pristine_loaded=None):

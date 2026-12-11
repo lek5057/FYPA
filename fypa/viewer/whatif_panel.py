@@ -1584,9 +1584,10 @@ class _WhatIfMixin:
         if s is None:
             return
         if bool(getattr(solution, "solver_info", {}).get("stub")):
+            from fypa.solve_failure import solve_error
             self._on_whatif_failed(
-                sid, "The what-if solve produced no result (meshing failed "
-                "or no closed rail).")
+                sid, solve_error(metadata) or "The what-if solve produced no "
+                "result (meshing failed or no closed rail).")
             return
         target = self._whatif_results_dir() / f"{s.id}.pkl"
         from fypa.cli import save_solution_file
