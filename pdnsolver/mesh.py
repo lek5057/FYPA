@@ -1035,6 +1035,62 @@ def repair_polygon_for_triangulation(
     return poly
 
 
+# Grid for the last-chance retry of a piece that hard-aborted Triangle twice.
+# 1 µm is far below any copper feature yet coarse enough to collapse the
+# near-coincident / near-collinear vertex clusters that survive the 0.1 µm
+# simplify above and still trip Triangle's exact-arithmetic predicates.
+_MESH_RETRY_SNAP_GRID_MM = 1e-3
+
+
+def snap_polygon_for_retry(
+    poly: shapely.geometry.Polygon,
+    grid: float = _MESH_RETRY_SNAP_GRID_MM,
+) -> shapely.geometry.Polygon | None:
+    """Snap ``poly`` to a ``grid`` mm lattice for a crash retry.
+
+    Returns the largest valid polygon of the snapped result, or None when
+    snapping leaves nothing usable (or does not change the outline at all,
+    so a retry would only crash the same way again).
+    """
+    try:
+        snapped = shapely.make_valid(shapely.set_precision(poly, grid))
+    except Exception:
+        return None
+    parts = [g for g in getattr(snapped, "geoms", [snapped])
+             if g.geom_type == "Polygon" and not g.is_empty]
+    if not parts:
+        return None
+    best = max(parts, key=lambda g: g.area)
+    if shapely.normalize(best).equals_exact(shapely.normalize(poly), 0.0):
+        return None
+    return best
+
+
+def snap_seeds_for_retry(
+    poly: shapely.geometry.Polygon,
+    seed_xy: np.ndarray | None,
+    grid: float = _MESH_RETRY_SNAP_GRID_MM,
+) -> np.ndarray | None:
+    """Snap seed points to the ``grid`` lattice for a retry of ``poly``.
+
+    Seeds left within one grid step of the outline (or outside it) are
+    dropped - pad-outline seeds that sit a rounding error off the copper
+    edge are a likely trigger for runaway refinement - and duplicates
+    collapse. Returns None when no seeds remain.
+    """
+    if seed_xy is None:
+        return None
+    seeds = np.asarray(seed_xy, dtype=np.float64).reshape(-1, 2)
+    if seeds.shape[0] == 0:
+        return None
+    seeds = np.unique(np.round(seeds / grid) * grid, axis=0)
+    points = shapely.points(seeds)
+    keep = (shapely.contains(poly, points)
+            & (shapely.distance(poly.boundary, points) > grid))
+    seeds = seeds[keep]
+    return seeds if seeds.shape[0] else None
+
+
 def _dedupe_ring_coords(coords: np.ndarray, tol: float) -> np.ndarray:
     """Collapse consecutive ring vertices closer than *tol*.
 
@@ -1112,23 +1168,33 @@ def _weld_shared_ring_vertices(
     return np.ascontiguousarray(vertices[keep]), segs
 
 
-def _drop_seeds_on_vertices(
+def _drop_degenerate_seeds(
     seeds: np.ndarray,
     ring_vertices: np.ndarray,
+    boundary,
+    tol: float,
 ) -> np.ndarray:
-    """Remove seed points that sit exactly on a ring vertex or repeat an
-    earlier seed. Triangle discards such an input vertex as a duplicate
-    anyway (see :func:`_weld_shared_ring_vertices`), and the mesh still has
-    a node at that location, so dropping it here changes no mesh. Seeds
-    merely *near* a vertex are kept: they are distinct Triangle inputs and
-    the mesh around them is unchanged by this guard."""
+    """Remove seed points Triangle can't refine around: within ``tol`` of a
+    ring vertex, of the polygon's boundary, or of an earlier seed.
+
+    A seed a hair off an edge (1e-14 mm, float noise from a pad centre on
+    the copper's edge), or two seeds 1e-14 mm apart, make a sliver that the
+    quality switch (``q``) keeps splitting: Triangle adds hundreds of
+    thousands of points to a sub-millimetre piece and stalls the solve.
+    ``tol`` is the tolerance ring vertices are welded at
+    (:data:`_MESH_VERTEX_SIMPLIFY_TOL_MM`, 0.1 µm), far below any real
+    attachment spacing; the mesh still has a node at or next to each
+    dropped seed."""
     if seeds.shape[0] == 0:
         return seeds
     keep = np.ones(seeds.shape[0], dtype=bool)
     if ring_vertices.shape[0] > 0:
         d, _ = scipy.spatial.cKDTree(ring_vertices).query(seeds)
-        keep &= d > 0.0
-    for a, b in scipy.spatial.cKDTree(seeds).query_pairs(0.0):
+        keep &= d > tol
+    if boundary is not None and not boundary.is_empty:
+        shapely.prepare(boundary)
+        keep &= ~shapely.dwithin(boundary, shapely.points(seeds), tol)
+    for a, b in scipy.spatial.cKDTree(seeds).query_pairs(tol):
         keep[max(a, b)] = False
     return seeds[keep]
 
@@ -1522,7 +1588,8 @@ def _prepare_polygon_for_triangle_arrays(
 
     if seed_xy is not None and seed_xy.size > 0:
         seeds = np.ascontiguousarray(seed_xy, dtype=np.float64).reshape(-1, 2)
-        seeds = _drop_seeds_on_vertices(seeds, vertices)
+        seeds = _drop_degenerate_seeds(
+            seeds, vertices, poly.boundary, _MESH_VERTEX_SIMPLIFY_TOL_MM)
         if seeds.shape[0] > 0:
             vertices = np.vstack([vertices, seeds])
     if holes_list:
@@ -1546,6 +1613,13 @@ def _triangulate_arrays(
     tri_input: dict = {"vertices": vertices, "segments": segments}
     if holes.shape[0] > 0:
         tri_input["holes"] = holes
+    steiner_cap = (
+        steiner_cap_for(vertices.min(axis=0), vertices.max(axis=0),
+                        vertices.shape[0], switches)
+        if vertices.shape[0] else None
+    )
+    if steiner_cap is not None:
+        switches = switches + f"S{steiner_cap}"
     try:
         tri_output = _triangle.triangulate(tri_input, switches)
     except Exception as e:
@@ -1568,6 +1642,37 @@ def _triangulate_arrays(
             f"{len(segments)} segments, {len(holes)} holes)"
         )
     return out_vertices, out_triangles
+
+
+# Cap on Steiner points Triangle may add to one piece. A uniform q-mesh adds
+# about one point per max-area cell, plus grading around small features; on
+# near-degenerate input Triangle can instead refine without end until the
+# machine runs out of memory ("Error: Out of memory." - seen on a 128 GB
+# machine). The cap is set well above any legitimate count: this many times
+# the bounding-box estimate, plus this many per input vertex, plus a floor.
+_STEINER_CAP_AREA_FACTOR = 4.0
+_STEINER_CAP_PER_INPUT_VERTEX = 30
+_STEINER_CAP_FLOOR = 200_000
+_MAX_AREA_SWITCH_RE = re.compile(r"a([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)")
+
+
+def steiner_cap_for(lo, hi, n_input_vertices: int, switches: str) -> int | None:
+    """Steiner-point limit for one Triangle call on input spanning ``lo`` to
+    ``hi`` (x, y), or None when the switches carry no max-area
+    (``a<area>``) or already set a limit (``S``)."""
+    if "S" in switches:
+        return None
+    m = _MAX_AREA_SWITCH_RE.search(switches)
+    if m is None:
+        return None
+    max_area = float(m.group(1))
+    if max_area <= 0.0:
+        return None
+    estimate = (float(hi[0]) - float(lo[0])) * (float(hi[1]) - float(lo[1])) / max_area
+    cap = (_STEINER_CAP_AREA_FACTOR * estimate
+           + _STEINER_CAP_PER_INPUT_VERTEX * n_input_vertices
+           + _STEINER_CAP_FLOOR)
+    return int(min(cap, 2_000_000_000))
 
 
 # Above this many boundary vertices, an unindexed ``shapely.distance`` (roughly

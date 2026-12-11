@@ -1531,6 +1531,15 @@ class _SolveWorker(QThread):
                             loaded, mesh_exc, mesher_config,
                             settings=self._settings,
                         )
+                except MemoryError:
+                    # The machine is out of memory (often the very reason
+                    # Triangle failed). Report the meshing failure itself
+                    # rather than letting a MemoryError from the board-view
+                    # packaging replace it.
+                    logging.getLogger(__name__).error(
+                        "Not enough memory to open the board with the mesh "
+                        "failure marked - reporting the meshing error only.")
+                    raise mesh_exc from None
                 finally:
                     self._in_python_packaging = False
                 if self._cancel_requested():

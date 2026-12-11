@@ -18,7 +18,7 @@ import shapely.geometry
 import shapely.wkb
 import warnings
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import (
     BrokenExecutor,
     CancelledError,
@@ -117,7 +117,16 @@ _MESH_PARALLEL_MIN_COORDS: int = int(
 # context-switching overhead. Use cpu_count() // 2 as a rough heuristic
 # for "physical cores" on machines with SMT/hyperthreading; user can
 # override with PDNSOLVER_MESH_MAX_WORKERS.
-_MESH_MAX_WORKERS_DEFAULT = max(1, (os.cpu_count() or 1) // 2 or 1)
+# A piece that cannot be meshed is written to the log (WKB hex + seeds +
+# switches) so it can be replayed offline - but only up to this size, so a
+# whole-board GND pour doesn't flood the log.
+_MESH_FAIL_DUMP_MAX_CHARS = 200_000
+
+# Pieces expected to need at least this many triangles are listed in the log
+# before meshing, so a memory blow-up can be traced to the copper causing it.
+_MESH_BIG_PIECE_TRIANGLES = 1_000_000
+
+_MESH_MAX_WORKERS_DEFAULT =max(1, (os.cpu_count() or 1) // 2 or 1)
 _MESH_MAX_WORKERS: int = int(
     os.environ.get("PDNSOLVER_MESH_MAX_WORKERS", str(_MESH_MAX_WORKERS_DEFAULT)),
 )
@@ -782,6 +791,22 @@ class _SharedMeshPool:
                 _active_shared_pool = self
         return self.pool
 
+    def discard(self) -> None:
+        """Shut the pool down without parking it - for a pool a crashed
+        worker has broken. A parked broken pool would be adopted by the next
+        pass or solve and fail every submit; the next :meth:`get` spawns a
+        fresh one instead."""
+        global _active_mesh_pool, _active_shared_pool
+        pool, self.pool, self.max_workers = self.pool, None, None
+        if pool is None:
+            return
+        with _active_mesh_pool_lock:
+            if _active_mesh_pool is pool:
+                _active_mesh_pool = None
+            if _active_shared_pool is self:
+                _active_shared_pool = None
+        pool.shutdown(cancel_futures=True, wait=True)
+
     def release(self) -> None:
         """Finish with the pool: park it for reuse, or shut it down when
         persistence is disabled."""
@@ -856,6 +881,28 @@ def shutdown_idle_mesh_pool() -> None:
         pool.shutdown(cancel_futures=True, wait=False)
 
 
+# Single-worker probe pools used to re-mesh pieces after a failure; tracked so
+# a cancel kills them too. Guarded by _active_mesh_pool_lock.
+_active_probe_pools: set[ProcessPoolExecutor] = set()
+
+
+def _kill_pool_workers(pool: ProcessPoolExecutor) -> None:
+    """Terminate ``pool``'s worker processes immediately (best effort).
+
+    ``ProcessPoolExecutor`` has no public kill; ``_processes`` (pid ->
+    Process) has been stable since Python 3.2. The pool then reports
+    ``BrokenProcessPool``, which the meshing dispatch turns into a clean
+    :class:`SolveCancelled` because the cancel event is set first.
+    """
+    procs = getattr(pool, "_processes", None) or {}
+    for proc in list(procs.values()):
+        try:
+            if proc.is_alive():
+                proc.terminate()
+        except Exception as e:  # pragma: no cover - defensive
+            log.warning(f"Could not stop mesh worker {proc.pid}: {e}")
+
+
 def cancel_active_mesh_pool() -> None:
     """Tear down any in-flight meshing pool. Safe to call from any thread
     and safe to call when no pool is active.
@@ -882,9 +929,14 @@ def cancel_active_mesh_pool() -> None:
         if _active_shared_pool is not None:
             _active_shared_pool.pool = None
             _active_shared_pool.max_workers = None
-    if pool is not None:
+        probes = list(_active_probe_pools)
+    for victim in ([pool] if pool is not None else []) + probes:
+        # A running Triangle call cannot be interrupted and may hold tens of
+        # GB; shutdown() alone would let it run on and keep that memory.
+        # Kill the worker processes so the memory is released now.
+        _kill_pool_workers(victim)
         try:
-            pool.shutdown(cancel_futures=True, wait=False)
+            victim.shutdown(cancel_futures=True, wait=False)
         except Exception as e:
             log.warning(f"cancel_active_mesh_pool: shutdown failed ({e})")
     # A cancel must not leave a warm pool behind either: the parked executor
@@ -1486,6 +1538,105 @@ def _mesh_polygons_in_parallel(
         log.error(enriched.format_user_message())
         return enriched
 
+    def _piece_where(idx: int) -> str:
+        ctx = (piece_contexts[idx] if piece_contexts is not None else {})
+        x0, y0, x1, y1 = polys[idx].bounds
+        layer = f' on "{ctx["layer_name"]}"' if ctx.get("layer_name") else ""
+        return (f"piece {idx + 1}/{n}{layer} ({polys[idx].area:.4g} mm², "
+                f"({x0:.3f}, {y0:.3f})-({x1:.3f}, {y1:.3f}) mm)")
+
+    def _n_input(idx: int) -> int:
+        # Triangle input vertices: ring coordinates minus each ring's
+        # repeated closing point, plus seeds. Approximate (the worker's
+        # repair may drop a few), hence the slack in _check_result.
+        poly, seeds = polys[idx], seed_xys[idx]
+        rings = 1 + len(getattr(poly, "interiors", ()))
+        return int(shapely.get_num_coordinates(poly)) - rings + (
+            0 if seeds is None else int(np.asarray(seeds).reshape(-1, 2).shape[0]))
+
+    def _log_replay(i: int, what: str = "failing",
+                    level: int = logging.ERROR) -> None:
+        """Log a piece in a form that can be replayed offline (WKB hex +
+        seeds + switches), when it is small enough."""
+        wkb_hex = shapely.wkb.dumps(polys[i], hex=True)
+        if len(wkb_hex) > _MESH_FAIL_DUMP_MAX_CHARS:
+            log.log(level, "%s: %s piece %d is too large to dump (%d WKB chars)",
+                    log_label, what, i + 1, len(wkb_hex))
+            return
+        seeds = seed_xys[i]
+        log.log(
+            level,
+            "%s: %s piece %d replay data - switches=%r adaptive=%r "
+            "seeds=%s wkb=%s",
+            log_label, what, i + 1, switches[i], adaptive,
+            "None" if seeds is None else np.asarray(seeds).tolist(), wkb_hex,
+        )
+
+    def _hits_cap(idx: int, poly, n_in: int, n_out: int) -> int | None:
+        """The Steiner cap when this result reached it, else None."""
+        x0, y0, x1, y1 = poly.bounds
+        cap = mesh.steiner_cap_for((x0, y0), (x1, y1), n_in, switches[idx])
+        if cap is not None and n_out - n_in >= 0.95 * cap:
+            return cap
+        return None
+
+    def _check_result(
+        idx: int, result: tuple[np.ndarray, np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Handle a piece on which Triangle hit the Steiner-point cap.
+
+        Hitting the cap means refinement ran away (it does on some
+        near-degenerate copper), leaving a needlessly dense, unfinished
+        mesh. Re-mesh the piece in-process with its outline and seeds
+        snapped to the 1 µm grid - bounded by the same cap, so it cannot
+        run away either - and keep that mesh when it finishes normally.
+        """
+        if adaptive is not None or polys[idx].is_empty:
+            return result
+        cap = _hits_cap(idx, polys[idx], _n_input(idx), len(result[0]))
+        if cap is None:
+            return result
+        log.warning(
+            "%s: mesh refinement of %s ran away and was stopped at the "
+            "%d-point limit (near-degenerate copper) - re-meshing it "
+            "snapped to a %.0f µm grid.", log_label, _piece_where(idx), cap,
+            mesh._MESH_RETRY_SNAP_GRID_MM * 1000.0,
+        )
+        _log_replay(idx, "runaway", logging.WARNING)
+        snapped = mesh.snap_polygon_for_retry(polys[idx])
+        if snapped is None:
+            snapped = polys[idx]
+        seeds = mesh.snap_seeds_for_retry(snapped, seed_xys[idx])
+        try:
+            v, s_, h = mesh._prepare_polygon_for_triangle_arrays(snapped, seeds)
+            retry = mesh._triangulate_arrays(v, s_, h, switches[idx])
+        except mesh.MeshingException as exc:
+            log.warning("%s: snapped re-mesh of piece %d failed (%s) - keeping "
+                        "the stopped mesh", log_label, idx + 1, exc)
+            return result
+        if _hits_cap(idx, snapped, len(v), len(retry[0])) is not None:
+            log.warning("%s: snapped re-mesh of piece %d ran away too - "
+                        "keeping the stopped mesh", log_label, idx + 1)
+            return result
+        log.warning("%s: piece %d re-meshed cleanly after snapping "
+                    "(%d points instead of %d)", log_label, idx + 1,
+                    len(retry[0]), len(result[0]))
+        return retry
+
+    def _log_biggest_pieces() -> None:
+        """Log the pieces expected to need the most triangles (memory)."""
+        if adaptive is not None:
+            return
+        estimates = []
+        for i in range(n):
+            m = mesh._MAX_AREA_SWITCH_RE.search(switches[i])
+            if m and float(m.group(1)) > 0:
+                estimates.append((2.0 * polys[i].area / float(m.group(1)), i))
+        for est, i in sorted(estimates, reverse=True)[:5]:
+            if est >= _MESH_BIG_PIECE_TRIANGLES:
+                log.info("%s: large piece - %s, ~%.3g triangles expected",
+                         log_label, _piece_where(i), est)
+
     def _mesh_one(idx: int) -> tuple[np.ndarray, np.ndarray]:
         poly, sxy, sw = polys[idx], seed_xys[idx], switches[idx]
         try:
@@ -1500,6 +1651,7 @@ def _mesh_polygons_in_parallel(
 
     # Fall back to serial when the pool wouldn't pay for itself: too few
     # pieces, or too little actual boundary work across them.
+    _log_biggest_pieces()
     _work = _estimate_mesh_work(polys)
     if n < _MESH_PARALLEL_THRESHOLD or _work < _MESH_PARALLEL_MIN_COORDS:
         if n >= _MESH_PARALLEL_THRESHOLD:
@@ -1509,7 +1661,7 @@ def _mesh_polygons_in_parallel(
             )
         results: list[tuple[np.ndarray, np.ndarray]] = []
         for i in range(n):
-            results.append(_mesh_one(i))
+            results.append(_check_result(i, _mesh_one(i)))
             done = i + 1
             if done == 1 or done == n or (done % 8 == 0):
                 log.info(f"{log_label}: {done}/{n} pieces meshed (serial)")
@@ -1520,50 +1672,115 @@ def _mesh_polygons_in_parallel(
     payloads = [shapely.wkb.dumps(p) for p in polys]
     results = [None] * n
 
-    def _pinpoint_worker_crash(
+    def _recover_from_worker_crash(
         unfinished: list[int],
-    ) -> mesh.MeshingException:
-        """Find the piece that actually aborted a worker.
+        first_errors: dict[int, mesh.MeshingException],
+        what: str = "mesh worker crashed",
+    ) -> None:
+        """Finish the unfinished pieces after a worker crash, or raise.
 
-        A hard Triangle abort kills its worker process, which marks the whole
-        pool broken; ``BrokenProcessPool`` then surfaces on *every* still-
-        pending future, so the one that raised it is an arbitrary in-flight
-        piece, not the culprit. Re-mesh each unfinished piece in its own
-        single-worker subprocess (one at a time) so a repeat abort takes down
-        only the probe, never this process, and we can name the real offender.
+        Also used for pieces Triangle rejected inside the pool
+        (``first_errors``): under memory pressure Triangle reports
+        "Out of memory" as a generic "invalid geometry" failure, so each is
+        retried on its own once the batch is done before it is blamed.
+
+        A hard Triangle abort (or an OOM / external kill) takes down its
+        worker process, which marks the whole pool broken; ``BrokenProcessPool``
+        then surfaces on *every* still-pending future, so the one that raised
+        it is an arbitrary in-flight piece, not the culprit. Re-mesh each
+        unfinished piece in a single-worker probe subprocess (one at a time) so
+        a repeat abort takes down only the probe, never this process:
+
+        * a clean re-mesh is KEPT (``results[i]``) - the crash was transient
+          or caused by another piece, and the solve carries on;
+        * a piece that aborts its probe too is retried once with its outline
+          snapped to a 1 µm grid (:func:`mesh.snap_polygon_for_retry`), which
+          clears the near-degenerate vertex clusters Triangle chokes on;
+        * only a piece that still fails is raised, named with its layer and
+          location so the user can find it.
         """
         log.info(
-            "%s: mesh worker crashed - isolating the failing copper piece "
-            "across %d unfinished piece(s)…",
-            log_label, len(unfinished),
+            "%s: %s - re-meshing %d piece(s) one at a time…",
+            log_label, what, len(unfinished),
         )
-        # Reuse ONE probe pool across all unfinished pieces (in submission
-        # order, so the pieces most likely to have been running are checked
-        # first). A clean re-mesh leaves the worker healthy, so the pool is
-        # reused; the offending piece hard-aborts its worker (BrokenProcessPool)
-        # and we return immediately - no piece after the culprit needs a pool,
-        # so a single spawn suffices instead of one per piece.
-        probe = ProcessPoolExecutor(max_workers=1)
+        probe: ProcessPoolExecutor | None = None
+
+        def _drop_probe() -> None:
+            nonlocal probe
+            if probe is None:
+                return
+            with _active_mesh_pool_lock:
+                _active_probe_pools.discard(probe)
+            probe.shutdown(cancel_futures=True, wait=True)
+            probe = None
+
+        def _run_probe(payload: bytes, i: int) -> tuple[np.ndarray, np.ndarray]:
+            # Reuse ONE probe across clean re-meshes; a crash breaks it, so the
+            # next call spawns a fresh one.
+            nonlocal probe
+            if probe is None:
+                probe = ProcessPoolExecutor(max_workers=1)
+                with _active_mesh_pool_lock:
+                    _active_probe_pools.add(probe)
+            try:
+                return probe.submit(
+                    mesh.triangulate_worker, payload, seed_xys[i],
+                    switches[i], adaptive,
+                ).result()
+            except (BrokenProcessPool, BrokenExecutor):
+                _drop_probe()
+                if _mesh_cancel_event.is_set():
+                    raise SolveCancelled("meshing cancelled") from None
+                raise
+
+        recovered = 0
         try:
             for i in unfinished:
+                if _mesh_cancel_event.is_set():
+                    raise SolveCancelled("meshing cancelled")
+                failure = first_errors.get(i)
                 try:
-                    fut = probe.submit(
-                        mesh.triangulate_worker, payloads[i], seed_xys[i],
-                        switches[i], adaptive,
-                    )
-                    fut.result()
+                    results[i] = _check_result(i, _run_probe(payloads[i], i))
+                    recovered += 1
+                    continue
                 except mesh.MeshingException as exc:
-                    return _enrich_failure(i, exc)
+                    failure = exc  # fails on its own too - retry snapped
                 except (BrokenProcessPool, BrokenExecutor):
-                    # This piece killed its worker: it's the offender.
-                    return _enrich_failure(i, _worker_crash_exception(i))
+                    pass  # piece i aborts Triangle on its own - retry snapped
+                snapped = mesh.snap_polygon_for_retry(polys[i])
+                if snapped is not None:
+                    try:
+                        results[i] = _run_probe(shapely.wkb.dumps(snapped), i)
+                    except (mesh.MeshingException, BrokenProcessPool,
+                            BrokenExecutor):
+                        pass
+                    else:
+                        ctx = (piece_contexts[i] if piece_contexts is not None
+                               else {})
+                        x0, y0, x1, y1 = polys[i].bounds
+                        log.warning(
+                            "%s: copper piece %d/%d%s failed in Triangle; meshed "
+                            "it after snapping its outline to a %.0f µm grid. "
+                            "Area %.4g mm², bounds (%.3f, %.3f)-(%.3f, %.3f) mm "
+                            "- check this copper for slivers or self-touching "
+                            "edges.",
+                            log_label, i + 1, n,
+                            f' on "{ctx["layer_name"]}"'
+                            if ctx.get("layer_name") else "",
+                            mesh._MESH_RETRY_SNAP_GRID_MM * 1000.0,
+                            polys[i].area, x0, y0, x1, y1,
+                        )
+                        recovered += 1
+                        continue
+                _log_replay(i)
+                raise _enrich_failure(
+                    i, failure if failure is not None
+                    else _worker_crash_exception(i))
         finally:
-            probe.shutdown(cancel_futures=True, wait=True)
-        # Every unfinished piece re-meshed cleanly: the original abort was
-        # transient (OOM, external kill), not a specific bad polygon. Blame
-        # the first unfinished piece as a best-effort marker.
-        blame = unfinished[0] if unfinished else 0
-        return _enrich_failure(blame, _worker_crash_exception(blame))
+            _drop_probe()
+        log.info("%s: recovered - %d piece(s) re-meshed on their own",
+                 log_label, recovered)
+
     # spawn-mode pool on Windows; workers re-import pdnsolver.mesh and pick up
     # the top-level triangulate_worker by name. When a shared pool is supplied
     # (solve's connected + disconnected passes reuse one), don't create or shut
@@ -1595,17 +1812,22 @@ def _mesh_polygons_in_parallel(
             raise
         done = 0
         next_log = 1
+        rejected: dict[int, mesh.MeshingException] = {}
         for fut in as_completed(future_to_idx):
             idx = future_to_idx[fut]
             try:
-                results[idx] = fut.result()
+                results[idx] = _check_result(idx, fut.result())
             except CancelledError as exc:
                 # A cancel_futures=True shutdown (the GUI cancel path) cancels
                 # the still-pending futures; their result() raises here. Report
                 # a clean cancellation instead of letting it escape solve().
                 raise SolveCancelled("meshing cancelled") from exc
             except mesh.MeshingException as exc:
-                raise _enrich_failure(idx, exc) from exc
+                # Don't fail yet: retried on its own after the batch (below).
+                rejected[idx] = exc
+                log.warning("%s: piece %d/%d failed in Triangle (%s) - will "
+                            "retry it on its own", log_label, idx + 1, n, exc)
+                continue
             except (BrokenProcessPool, BrokenExecutor) as exc:
                 # A user cancel that tore the pool down can also surface here -
                 # that's a cancellation, not a bad polygon, so report it cleanly
@@ -1618,9 +1840,15 @@ def _mesh_polygons_in_parallel(
                 # culprit. Close the (now unusable) pool and re-probe the
                 # unfinished pieces in isolation to name the real offender.
                 if shared_pool is not None:
-                    shared_pool.close()
+                    shared_pool.discard()
                 unfinished = [i for i in range(n) if results[i] is None]
-                raise _pinpoint_worker_crash(unfinished) from exc
+                try:
+                    _recover_from_worker_crash(unfinished, rejected)
+                except mesh.MeshingException as fail:
+                    raise fail from exc
+                rejected.clear()
+                log.info(f"{log_label}: {n}/{n} pieces meshed")
+                break
             done += 1
             # Per-piece progress every doubling (1, 2, 4, 8, …) plus the
             # last one - gives a useful pulse without spamming for large
@@ -1628,6 +1856,11 @@ def _mesh_polygons_in_parallel(
             if done >= next_log or done == n:
                 log.info(f"{log_label}: {done}/{n} pieces meshed")
                 next_log *= 2
+        if rejected:
+            _recover_from_worker_crash(
+                sorted(rejected), rejected,
+                what=f"Triangle failed on {len(rejected)} piece(s)",
+            )
     finally:
         if own_pool:
             with _active_mesh_pool_lock:
@@ -3535,6 +3768,8 @@ def _solve_robust(
     r: np.ndarray,
     symmetric: bool = False,
     row_describer: Callable[[int], str] | None = None,
+    record: dict | None = None,
+    skip: Collection[str] = (),
 ) -> tuple[np.ndarray, str, int, float]:
     """Solve ``L_csc @ v = r`` with staged automatic fallback when the direct
     solve fails.
@@ -3551,6 +3786,13 @@ def _solve_robust(
     iterative methods (1 for direct), and ``residual_norm`` is ``||L·v - r||``
     against the original system - already needed for the fallback check, so
     it is handed back rather than recomputed by the caller.
+
+    ``record`` (optional, cleared first) receives ``"failed"``: the direct
+    methods that returned a bad answer here, ``"method"``: the winner, and
+    ``"lu"``: the SuperLU factorisation when SuperLU won, so the adjoint
+    solves can re-use it (it solves ``Lᵀ`` too) instead of factorising the
+    same matrix again. ``skip`` names direct methods not to try: ones that
+    already failed on this matrix.
 
     The MNA matrix assembled by this solver is **symmetric indefinite**:
     Laplacian + Resistor stamps contribute positive eigenvalues, and the
@@ -3599,6 +3841,18 @@ def _solve_robust(
     # PARDISO factorisation (stronger, full pivoting) and SuperLU follow as
     # progressively more robust retries. Each is checked by the same
     # residual test; the first that passes wins.
+    if record is not None:
+        record.clear()
+        record["failed"] = set()
+    superlu: list = []   # the factorisation, once SuperLU has run
+
+    def _superlu_solve() -> np.ndarray:
+        # splu + solve is what spsolve does internally (same COLAMD ordering
+        # and pivoting); keeping the factor object lets the caller re-use it.
+        lu = scipy.sparse.linalg.splu(L_csc)
+        superlu.append(lu)
+        return lu.solve(r)
+
     attempts: list = []
     if _HAVE_PARDISO:
         _configure_mkl_threads()
@@ -3606,8 +3860,8 @@ def _solve_robust(
             attempts.append(
                 ("pardiso-sym", lambda: _pardiso_solve_sym(L_csc, r)))
         attempts.append(("pardiso", lambda: _pardiso_solve_unsym(L_csc, r)))
-    attempts.append(
-        ("superlu", lambda: scipy.sparse.linalg.spsolve(L_csc, r)))
+    attempts.append(("superlu", _superlu_solve))
+    attempts = [a for a in attempts if a[0] not in skip]
 
     best_v: np.ndarray | None = None
     best_res = math.inf
@@ -3620,6 +3874,8 @@ def _solve_robust(
         except Exception as e:
             log.warning("Direct solve (%s) raised (%s) - trying next method.",
                         label, e)
+            if record is not None:
+                record["failed"].add(label)
             continue
         residual_norm = _residual(v)
         if residual_norm <= abs_tol:
@@ -3627,7 +3883,14 @@ def _solve_robust(
                 "Direct solve (%s): residual=%.4g (<= tol=%.4g, ||r||=%.4g) "
                 "- good.", label, residual_norm, abs_tol, r_norm,
             )
+            if record is not None:
+                record["method"] = label
+                if label == "superlu" and superlu:
+                    record["lu"] = superlu[-1]
             return v, label, 1, residual_norm
+        if record is not None:
+            record["failed"].add(label)
+        superlu.clear()   # a failed factorisation is not worth keeping
         log.warning(
             "Direct solve (%s) returned residual=%.4g (> tol=%.4g, "
             "||r||=%.4g) - near-singular, trying a more robust method.",
@@ -3830,43 +4093,83 @@ def _solve_transposed_multi(
     G: np.ndarray,
     symmetric: bool,
     row_describer: Callable[[int], str] | None = None,
+    forward: dict | None = None,
 ) -> np.ndarray:
     """Solve ``Lᵀ·Λ = G`` for every column of ``G`` - the adjoint systems.
 
-    A symmetric ``L`` is its own transpose, so the symmetric PARDISO path
-    finds the factorisation the forward solve just cached and runs only the
-    solve phase, all columns in one call. An unsymmetric ``L`` (regulators)
-    costs one factorisation of ``Lᵀ``, shared by every column. Columns whose
-    residual misses the forward solve's tolerance are re-solved one at a
-    time through :func:`_solve_robust`'s fallback ladder.
+    ``forward`` is the forward solve's ``record`` (see :func:`_solve_robust`)
+    and decides the method, so no factorisation is repeated and no method
+    that already failed on this matrix is tried again:
+
+    * SuperLU solved the forward system: its factorisation solves ``Lᵀ``
+      directly (``trans="T"``), all columns at once - no new factorisation.
+    * PARDISO solved it: one PARDISO call for all columns. A symmetric ``L``
+      is its own transpose, so the symmetric path re-uses the cached
+      factorisation; an unsymmetric ``L`` (regulators) costs one
+      factorisation of ``Lᵀ``, shared by every column.
+
+    Columns that miss the tolerance get ONE SuperLU factorisation of ``Lᵀ``
+    between them (unless SuperLU was what just failed); only a column still
+    failing after that goes on to :func:`_solve_robust`'s iterative stages,
+    with every direct method that failed here skipped.
     """
     A = L_csc if symmetric else L_csc.T.tocsc()
     tol = np.maximum(_DIRECT_SOLVE_ABS_TOL_FLOOR,
                      _DIRECT_SOLVE_REL_TOL * np.linalg.norm(G, axis=0))
+    forward = forward or {}
+    failed = set(forward.get("failed") or ())
+    lu = forward.get("lu")
+    tried: set[str] = set()
     lam: np.ndarray | None = None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # singular-matrix notices
-            if _HAVE_PARDISO:
-                _configure_mkl_threads()
-                lam = (_pardiso_solve_sym(A, G) if symmetric
-                       else _pardiso_solve_unsym(A, G))
-            else:
-                lam = scipy.sparse.linalg.splu(A).solve(G)
+            if lu is not None:
+                tried.add("superlu")
+                lam = lu.solve(np.asarray(G, dtype=DTYPE), trans="T")
+            elif _HAVE_PARDISO and forward.get("method") != "superlu":
+                sym = symmetric and "pardiso-sym" not in failed
+                label = "pardiso-sym" if sym else "pardiso"
+                if label not in failed:
+                    tried.add(label)
+                    _configure_mkl_threads()
+                    lam = (_pardiso_solve_sym(A, G) if sym
+                           else _pardiso_solve_unsym(A, G))
     except Exception as e:
-        log.warning("Batched adjoint solve raised (%s) - solving each "
-                    "target separately.", e)
+        log.warning("Batched adjoint solve (%s) raised (%s).",
+                    "/".join(sorted(tried)), e)
     if lam is None:
         lam = np.zeros_like(G)
         bad = np.arange(G.shape[1])
     else:
         lam = np.asarray(lam, dtype=DTYPE).reshape(G.shape)
-        resid = np.linalg.norm(A @ lam - G, axis=0)
-        bad = np.flatnonzero(resid > tol)
+        bad = np.flatnonzero(np.linalg.norm(A @ lam - G, axis=0) > tol)
+    if bad.size and "superlu" not in tried | failed:
+        if tried:
+            log.warning(
+                "Copper-sensitivity solve (%s) missed the tolerance for %d of "
+                "%d load(s); solving those with one SuperLU factorisation.",
+                "/".join(sorted(tried)), bad.size, G.shape[1])
+        tried.add("superlu")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                sub = scipy.sparse.linalg.splu(A).solve(
+                    np.ascontiguousarray(G[:, bad]))
+            lam[:, bad] = np.asarray(sub, dtype=DTYPE).reshape(
+                G.shape[0], bad.size)
+            bad = bad[np.linalg.norm(A @ lam[:, bad] - G[:, bad], axis=0)
+                      > tol[bad]]
+        except Exception as e:
+            log.warning("SuperLU adjoint solve raised (%s).", e)
+    if bad.size:
+        log.warning(
+            "%d copper-sensitivity solve(s) failed every direct method; "
+            "trying the iterative fallback for each.", bad.size)
     for j in bad:
         lam[:, j], *_ = _solve_robust(
             A, np.ascontiguousarray(G[:, j]), symmetric=symmetric,
-            row_describer=row_describer,
+            row_describer=row_describer, skip=tried | failed,
         )
     return lam
 
@@ -4255,9 +4558,15 @@ def solve(prob: problem.Problem,
             return "voltage-source current variable (MNA Lagrange row)"
         return "ground-reference variable (an isolated subsystem)"
 
+    # What the forward solve used and what failed, plus its SuperLU
+    # factorisation when SuperLU won: the adjoint solves below re-use it
+    # rather than retrying methods that already failed on this matrix.
+    # Only kept when there are adjoint solves to use it.
+    forward_direct: dict = {}
+    forward_record = forward_direct if prob.sensitivity_targets else None
     v_solve, solver_method, solver_iterations, residual_norm = _solve_robust(
         L_csc, r_solve, symmetric=matrix_is_symmetric,
-        row_describer=_describe_solver_row,
+        row_describer=_describe_solver_row, record=forward_record,
     )
     # Expand the reduced solution back to the full N-variable space so every
     # downstream consumer (per-layer ZeroForms, diagnostics) is unchanged -
@@ -4396,6 +4705,7 @@ def solve(prob: problem.Problem,
                     _solve_robust(
                         L_t, r_solve, symmetric=matrix_is_symmetric,
                         row_describer=_describe_solver_row,
+                        record=forward_record,
                     )
                 v = v_solve[inverse] if inverse is not None else v_solve
                 L_csc = L_t
@@ -4467,6 +4777,7 @@ def solve(prob: problem.Problem,
             lam_red = _solve_transposed_multi(
                 L_csc, G, matrix_is_symmetric,
                 row_describer=_describe_solver_row,
+                forward=forward_direct,
             )
             offs = vindex.mesh_vertex_offsets
             counts = np.diff(offs)
@@ -4489,6 +4800,8 @@ def solve(prob: problem.Problem,
                 }
         _record_stage(timings, "Adjoint (sensitivity) solves", _t0,
                       f" ({len(targets)} target(s))")
+    # A kept SuperLU factorisation of a board-sized matrix is gigabytes.
+    forward_direct.clear()
 
     # --- Solver diagnostics ----------------------------------------------
     # The residual is measured against the system actually solved (reduced

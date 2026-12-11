@@ -199,3 +199,88 @@ def test_superlu_fallback_gives_the_same_adjoint(regulator, monkeypatch):
         assert (_layer_value_sum(alt, prob, "gnd", key)
                 == pytest.approx(_layer_value_sum(sol, prob, "gnd", key),
                                  rel=1e-6))
+
+
+# --- a failed method is not retried for the adjoints ------------------------
+
+def _count(monkeypatch, name, fail_when=lambda b: True):
+    """Wrap solver function ``name``: count its calls and, when ``fail_when``
+    says so, return garbage (a huge residual) instead of the answer."""
+    calls = []
+    real = getattr(S, name)
+
+    def wrapped(A, b):
+        calls.append(np.ndim(b))
+        if fail_when(b):
+            return np.full(np.shape(b), 1.0e3)
+        return real(A, b)
+    monkeypatch.setattr(S, name, wrapped)
+    return calls
+
+
+def _count_splu(monkeypatch):
+    calls = []
+    real = S.scipy.sparse.linalg.splu
+
+    def wrapped(A, *a, **k):
+        calls.append(A.shape)
+        return real(A, *a, **k)
+    monkeypatch.setattr(S.scipy.sparse.linalg, "splu", wrapped)
+    return calls
+
+
+def _same_adjoints(sol, alt, prob):
+    for key in ("U1", "U2"):
+        assert _objective(alt, key) == pytest.approx(_objective(sol, key),
+                                                     rel=1e-9)
+        for layer in ("top_a", "top_b", "gnd"):
+            assert (_layer_value_sum(alt, prob, layer, key)
+                    == pytest.approx(_layer_value_sum(sol, prob, layer, key),
+                                     rel=1e-6))
+
+
+@pytest.mark.parametrize("regulator", [False, True])
+def test_pardiso_failing_the_forward_solve_is_not_tried_for_adjoints(
+        regulator, monkeypatch):
+    """PARDISO fails the forward solve and SuperLU wins: the adjoints re-use
+    that SuperLU factorisation - no more PARDISO calls, no new factorisation
+    (the board log showed one PARDISO + SuperLU retry per load: 37 min)."""
+    if not S._HAVE_PARDISO:
+        pytest.skip("PARDISO not available")
+    sol, prob, _ = _solve(regulator=regulator)
+    sym = _count(monkeypatch, "_pardiso_solve_sym")
+    unsym = _count(monkeypatch, "_pardiso_solve_unsym")
+    splu = _count_splu(monkeypatch)
+    alt, _, _ = _solve(regulator=regulator)
+    # Forward ladder only: (sym +) unsym, each once.
+    assert len(sym) == (0 if regulator else 1)
+    assert len(unsym) == 1
+    assert len(splu) == 1               # the forward solve's, re-used
+    assert alt.solver_info.method == "superlu"
+    _same_adjoints(sol, alt, prob)
+
+
+@pytest.mark.parametrize("regulator", [False, True])
+def test_adjoints_pardiso_misses_share_one_superlu(regulator, monkeypatch):
+    """PARDISO solves the forward system but misses the batched adjoints:
+    every missed load is solved by ONE SuperLU factorisation, not a
+    PARDISO-then-SuperLU retry per load."""
+    if not S._HAVE_PARDISO:
+        pytest.skip("PARDISO not available")
+    sol, prob, _ = _solve(regulator=regulator)
+    adjoint_only = (lambda b: np.ndim(b) == 2)
+    name = "_pardiso_solve_unsym" if regulator else "_pardiso_solve_sym"
+    pardiso = _count(monkeypatch, name, fail_when=adjoint_only)
+    splu = _count_splu(monkeypatch)
+    robust = []
+    real_robust = S._solve_robust
+
+    def counted(*a, **k):
+        robust.append(1)
+        return real_robust(*a, **k)
+    monkeypatch.setattr(S, "_solve_robust", counted)
+    alt, _, _ = _solve(regulator=regulator)
+    assert pardiso == [1, 2]            # forward, then one batched adjoint
+    assert len(splu) == 1               # all missed loads together
+    assert len(robust) == 1             # the forward solve only
+    _same_adjoints(sol, alt, prob)
